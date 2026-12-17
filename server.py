@@ -1,0 +1,793 @@
+# -*- coding: utf-8 -*-
+"""
+用户可控上下文 Agent 原型 · 后端
+零依赖：仅使用 Python 标准库。
+启动：python server.py   然后浏览器打开 http://127.0.0.1:8765
+"""
+import json
+import os
+import re
+import uuid
+import html as html_mod
+import urllib.request
+import urllib.error
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+MEM_FILE = os.path.join(DATA_DIR, "memories.json")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+
+DEFAULT_CONFIG = {
+    "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    "api_key": "",
+    "model": "glm-4.7-flash",
+    "temperature": 0.7,
+    "budget": 8000,
+    "system_prompt": "参考下方资料（如有）回答问题。"
+}
+
+# 两种预设回答模式，供前端一键切换
+ANSWER_MODES = {
+    "normal": "参考下方资料（如有）回答问题。",
+    "strict": "你是一个严谨的助手。请严格依据下面提供的【上下文资料】回答问题；如果资料中没有依据，就明确说明不知道，不要编造。"
+}
+
+# ============ 工具（Function Calling）============
+
+# 暴露给模型的工具清单，OpenAI/智谱兼容格式
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "【专用工具·天气】查询某个城市未来几天的天气预报，返回结构化、准确的温度/天气/降雨概率。当用户询问天气、气温、冷热、下雨、穿衣建议等与天气相关的问题时，必须优先调用此工具，不要用 fetch_url 替代，也不要凭记忆编造。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "城市名称，中文或英文均可，例如：北京、上海、Hangzhou。必填。"},
+                    "days": {"type": "integer", "description": "想查询几天的预报，1到7，默认3。选填。"}
+                },
+                "required": ["city"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "【通用工具·兜底】抓取任意网页并返回正文文本。当没有专用工具能回答用户问题（如查车票、查新闻、查某个网站内容、查实时信息），或用户直接给出了网址时，使用本工具联网获取真实内容。选择规则：先看有没有专用工具——天气类问题用 get_weather；其它需要实时/外部信息、且没有专用工具可用的，一律用本工具。重要：连续抓取 2-3 个网址仍失败或被反爬拦截时，立即停止尝试，基于已有信息如实回答，并说明该实时信息无法通过工具获取、建议用户去官方渠道查询。绝对不要无休止地更换网址反复尝试。不要凭记忆编造实时数据。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要抓取的完整网址，必须以 http:// 或 https:// 开头。必填。"},
+                    "max_chars": {"type": "integer", "description": "最多返回多少字符的正文，1到8000，默认4000。选填。"}
+                },
+                "required": ["url"]
+            }
+        }
+    }
+]
+
+# WMO 天气代码 → 中文
+WMO = {
+    0: "晴", 1: "大部晴朗", 2: "局部多云", 3: "阴",
+    45: "雾", 48: "雾凇", 51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 71: "小雪", 73: "中雪", 75: "大雪",
+    80: "小阵雨", 81: "阵雨", 82: "强阵雨", 95: "雷阵雨", 96: "雷阵雨伴冰雹", 99: "强雷阵雨伴冰雹"
+}
+
+
+def http_json(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": "context-agent/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_weather(city, days=3):
+    """调用 open-meteo 免费天气 API（无需 key）"""
+    try:
+        days = max(1, min(7, int(days)))
+    except (ValueError, TypeError):
+        days = 3
+    geo_url = "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&language=zh&format=json" % urllib.parse.quote(str(city))
+    geo = http_json(geo_url)
+    results = geo.get("results") or []
+    if not results:
+        return {"ok": False, "error": "找不到城市：%s" % city}
+    loc = results[0]
+    lat, lon = loc["latitude"], loc["longitude"]
+    fc_url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+              "&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max"
+              "&timezone=auto&forecast_days=%d" % (lat, lon, days))
+    fc = http_json(fc_url)
+    daily = fc.get("daily", {})
+    out = {
+        "ok": True,
+        "city": loc.get("name", city),
+        "country": loc.get("country", ""),
+        "timezone": fc.get("timezone", ""),
+        "forecast": []
+    }
+    times = daily.get("time", [])
+    for i, t in enumerate(times):
+        code = (daily.get("weather_code") or [None] * len(times))[i] if i < len(daily.get("weather_code", [])) else None
+        out["forecast"].append({
+            "date": t,
+            "weather": WMO.get(code, "未知(code %s)" % code),
+            "max_c": (daily.get("temperature_2m_max") or [None] * len(times))[i],
+            "min_c": (daily.get("temperature_2m_min") or [None] * len(times))[i],
+            "rain_prob": (daily.get("precipitation_probability_max") or [None] * len(times))[i]
+        })
+    return out
+
+
+class _HTMLText(HTMLParser):
+    """极简 HTML 正文提取器：跳过 script/style，收集可见文本。"""
+    SKIP = ("script", "style", "noscript", "svg", "head", "textarea")
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self._skip += 1
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self._skip > 0:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if self._skip == 0:
+            s = re.sub(r"\s+", " ", data).strip()
+            if s:
+                self.parts.append(s)
+
+
+def _guess_encoding(raw, header=None):
+    """从 Content-Type 或 HTML meta 猜编码。"""
+    m = re.search(r"charset=([\w-]+)", header or "", re.I)
+    if m:
+        return m.group(1)
+    m = re.search(br'charset=["\']?([\w-]+)', raw[:2048], re.I)
+    if m:
+        return m.group(1).decode("ascii", errors="ignore")
+    return "utf-8"
+
+
+def fetch_url(url, max_chars=4000):
+    """通用工具：抓取任意网页并提取正文文本。"""
+    url = str(url).strip()
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "只支持 http:// 或 https:// 开头的网址：%s" % url}
+    try:
+        max_chars = max(1, min(8000, int(max_chars)))
+    except (ValueError, TypeError):
+        max_chars = 4000
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read(3_000_000)  # 最多读 3MB
+            ctype = resp.headers.get("Content-Type", "")
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": "HTTP %s（可能是反爬或需要登录）" % e.code, "url": url}
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)), "url": url}
+
+    enc = _guess_encoding(raw, ctype)
+    try:
+        text = raw.decode(enc, errors="replace")
+    except LookupError:
+        text = raw.decode("utf-8", errors="replace")
+
+    # JSON 原样返回；HTML 走正文提取
+    if "json" in ctype.lower() or text.lstrip().startswith(("{", "[")):
+        content = text
+    else:
+        # 先剥掉 script/style/head/注释，避免 CSS/JS 混进正文
+        cleaned = re.sub(r"(?is)<(script|style|head|noscript|svg|textarea)\b[^>]*>.*?</\1\s*>", " ", text)
+        cleaned = re.sub(r"(?s)<!--.*?-->", " ", cleaned)
+        parser = _HTMLText()
+        try:
+            parser.feed(cleaned)
+        except Exception:
+            pass
+        content = "\n".join(parser.parts)
+
+    content = html_mod.unescape(content).strip()
+    truncated = len(content) > max_chars
+    if truncated:
+        content = content[:max_chars] + "\n…（内容过长已截断）"
+    return {
+        "ok": True,
+        "url": url,
+        "final_url": final_url,
+        "content_type": ctype,
+        "chars": len(content),
+        "truncated": truncated,
+        "content": content or "（页面没有可提取的正文，可能被反爬或需要 JS 渲染）"
+    }
+
+
+TOOL_FUNCS = {"get_weather": get_weather, "fetch_url": fetch_url}
+
+
+def execute_tool(name, arguments):
+    fn = TOOL_FUNCS.get(name)
+    if not fn:
+        return {"ok": False, "error": "未知工具：%s" % name}
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else (arguments or {})
+        return fn(**args)
+    except Exception as e:
+        return {"ok": False, "error": "工具执行失败：%s: %s" % (type(e).__name__, str(e))}
+
+DEFAULT_MEMORIES = [
+    {
+        "id": "seed-1",
+        "title": "我的写作偏好",
+        "content": "用户偏好简洁、条理清晰的中文回答，不喜欢空话套话。",
+        "layer": "system",
+        "include": True,
+        "pin": True,
+        "tokens": 0,
+        "tags": ["偏好"],
+        "lifetime": "permanent",
+        "created": "2026-01-01T00:00:00"
+    },
+    {
+        "id": "seed-2",
+        "title": "项目背景",
+        "content": "正在做一个「用户可控上下文」的 Agent 原型，用本地 Python + 网页界面，模型走智谱 GLM 的 OpenAI 兼容接口。",
+        "layer": "knowledge",
+        "include": True,
+        "pin": False,
+        "tokens": 0,
+        "tags": ["项目"],
+        "lifetime": "permanent",
+        "created": "2026-01-01T00:00:01"
+    },
+    {
+        "id": "seed-3",
+        "title": "昨天的闲聊",
+        "content": "昨天随便聊了聊天气和晚饭吃什么，与当前任务无关。",
+        "layer": "history",
+        "include": False,
+        "pin": False,
+        "tokens": 0,
+        "tags": ["闲聊"],
+        "lifetime": "temporary",
+        "created": "2026-01-01T00:00:02"
+    },
+    {
+        "id": "seed-4",
+        "title": "一条过期信息",
+        "content": "上周说要改用另一个模型，但后来决定不变。这条已过期。",
+        "layer": "note",
+        "include": False,
+        "pin": False,
+        "tokens": 0,
+        "tags": ["决策"],
+        "lifetime": "temporary",
+        "created": "2026-01-01T00:00:03"
+    }
+]
+
+LAYER_LABELS = {
+    "system": "常驻指令",
+    "knowledge": "项目知识",
+    "history": "历史会话",
+    "note": "临时笔记"
+}
+
+
+def load_json(path, default):
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(default, f, ensure_ascii=False, indent=2)
+        return json.loads(json.dumps(default))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return json.loads(json.dumps(default))
+
+
+def save_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def estimate_tokens(text):
+    """粗略估算 token：中文约 1.5 token/字，英文约 0.3 token/字符。原型够用。"""
+    if not text:
+        return 0
+    cjk = len(re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf]", text))
+    other = len(text) - cjk
+    return int(round(cjk * 1.5 + other * 0.3))
+
+
+# ---------- 密钥脱敏 ----------
+# 写回记忆前把敏感串打码，避免 key / token / 私钥被存进记忆池后喂给模型。
+_SENSITIVE_PATTERNS = [
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
+    ("OPENAI_KEY", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("ZHIPU_KEY", re.compile(r"\b[0-9a-fA-F]{16,}\.[A-Za-z0-9]{16,}\b")),
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)),
+    ("BEARER", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{12,}")),
+    ("AWS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+]
+
+
+def sanitize_text(text, extra_secrets=None):
+    """把文本里的敏感串替换为 [已脱敏:类型]；返回 (打码后文本, 命中类型列表)。"""
+    if not text:
+        return text, []
+    out = text
+    hits = []
+    for label, pat in _SENSITIVE_PATTERNS:
+        if pat.search(out):
+            out = pat.sub("[已脱敏:%s]" % label, out)
+            hits.append(label)
+    # 额外精确匹配：把配置里真实的 api_key 直接抹掉（防止自定义格式漏网）
+    for secret in (extra_secrets or []):
+        if secret and len(secret) >= 8 and secret in out:
+            out = out.replace(secret, "[已脱敏:API_KEY]")
+            if "API_KEY" not in hits:
+                hits.append("API_KEY")
+    return out, hits
+
+
+def _cfg_secrets():
+    """从配置中取出需要精确脱敏的值（api_key）。"""
+    cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    key = cfg.get("api_key", "")
+    return [key] if key else []
+
+
+# ---------- 字段规范化（兼容旧数据） ----------
+LIFETIME_DEFAULT = "permanent"   # 旧记忆没有该字段时，按永久处理
+TEMP_TTL_DAYS = 30               # 暂时记忆超过这个天数标为“可清理”（不自动删）
+
+
+def _parse_dt(s):
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def normalize_memory(m):
+    """给旧记忆补齐 tags / lifetime / created 字段，并计算 expired 标记。"""
+    m.setdefault("tags", [])
+    if not isinstance(m.get("tags"), list):
+        m["tags"] = []
+    lt = m.get("lifetime")
+    if lt not in ("permanent", "temporary"):
+        m["lifetime"] = LIFETIME_DEFAULT
+    if not m.get("created"):
+        m["created"] = datetime.now().isoformat(timespec="seconds")
+    # 过期只标记、不删除
+    m["expired"] = False
+    if m["lifetime"] == "temporary":
+        dt = _parse_dt(m["created"])
+        if dt and datetime.now() - dt > timedelta(days=TEMP_TTL_DAYS):
+            m["expired"] = True
+    return m
+
+
+def sanitize_tags(value):
+    """把 tags 输入规范成字符串数组：接受数组或逗号分隔字符串。"""
+    if isinstance(value, list):
+        tags = [str(t).strip() for t in value]
+    elif isinstance(value, str):
+        tags = [t.strip() for t in re.split(r"[,，\s]+", value)]
+    else:
+        tags = []
+    seen, out = set(), []
+    for t in tags:
+        t = t.lstrip("#").strip()[:24]
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out[:12]
+
+
+def refresh_tokens(memories):
+    for m in memories:
+        normalize_memory(m)
+        m["tokens"] = estimate_tokens(m.get("content", ""))
+    return memories
+
+
+def assemble(memories, question, config):
+    """按用户勾选组装 messages，返回预览与统计。"""
+    included = [m for m in memories if m.get("include")]
+    pinned = [m for m in included if m.get("pin")]
+    rest = [m for m in included if not m.get("pin")]
+
+    # 常驻项 + 系统提示词 → system
+    sys_parts = [config.get("system_prompt", "")]
+    for m in pinned:
+        sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")), m.get("title", ""), m.get("content", "")))
+    system_content = "\n\n".join([p for p in sys_parts if p.strip()])
+
+    # 其余按层分组
+    group_order = ["knowledge", "history", "note"]
+    ctx_parts = []
+    for layer in group_order:
+        items = [m for m in rest if m.get("layer") == layer]
+        if items:
+            block = "【%s】\n" % LAYER_LABELS[layer]
+            block += "\n".join("- %s：%s" % (m.get("title", "未命名"), m.get("content", "")) for m in items)
+            ctx_parts.append(block)
+    context_content = "\n\n".join(ctx_parts)
+
+    # 合并进 system（更省 token 且模型更遵守）
+    if context_content:
+        full_system = system_content + "\n\n" + "以下是用户允许你参考的资料：\n" + context_content
+    else:
+        full_system = system_content
+
+    messages = [
+        {"role": "system", "content": full_system},
+        {"role": "user", "content": question}
+    ]
+
+    stats = {
+        "system_tokens": estimate_tokens(full_system),
+        "question_tokens": estimate_tokens(question),
+        "total_tokens": estimate_tokens(full_system) + estimate_tokens(question),
+        "budget": config.get("budget", 8000),
+        "included_count": len(included),
+        "excluded_count": len(memories) - len(included),
+        "included_items": [
+            {"id": m["id"], "title": m.get("title"), "layer": m.get("layer"),
+             "layer_label": LAYER_LABELS.get(m.get("layer"), m.get("layer")),
+             "pin": m.get("pin", False), "tokens": m.get("tokens", 0)}
+            for m in included
+        ]
+    }
+    over = stats["total_tokens"] > stats["budget"]
+    return messages, stats, over
+
+
+def call_model(messages, config, tools=None):
+    """调用模型。传 tools 时返回完整 message（可能含 tool_calls）；否则返回纯文本。"""
+    api_key = config.get("api_key", "").strip()
+    if not api_key:
+        return {"ok": False, "error": "还没有配置 API Key。请点右上角「设置」填入智谱 API Key。"}
+    payload = {
+        "model": config.get("model", "glm-4.7-flash"),
+        "messages": messages,
+        "temperature": config.get("temperature", 0.7),
+        "stream": False
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        config.get("base_url", "https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + api_key
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        message = body["choices"][0]["message"]
+        usage = body.get("usage", {})
+        return {
+            "ok": True,
+            "message": message,
+            "content": message.get("content") or "",
+            "tool_calls": message.get("tool_calls") or [],
+            "usage": usage
+        }
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        return {"ok": False, "error": "HTTP %s：%s" % (e.code, detail[:500])}
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e))}
+
+
+def _result_usable(result):
+    """判断一次工具结果是否算"拿到了有用数据"。"""
+    if not isinstance(result, dict):
+        return False
+    if not result.get("ok"):
+        return False
+    # 抓到正文但几乎为空，也算无效
+    if "chars" in result and isinstance(result["chars"], int) and result["chars"] < 20:
+        return False
+    return True
+
+
+def agent_loop(messages, config, max_rounds=6, on_step=None):
+    """Function Calling 循环：模型决策 → 执行工具 → 结果回传 → 再决策，直到给出最终回答。
+
+    熔断保护：连续 FAIL_LIMIT 次工具抓取失败后，停止提供工具并强制模型收尾，
+    避免模型无休止地换网址重试把用户卡在"思考中"。
+    on_step(step_dict) 若提供，每步回调一次，可用于实时进度。
+    """
+    FAIL_LIMIT = 3
+    trace = []
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    rounds = 0
+    fail_streak = 0
+    forced_finish = False
+
+    def emit(step):
+        trace.append(step)
+        if on_step:
+            try:
+                on_step(step)
+            except Exception:
+                pass
+
+    for rnd in range(1, max_rounds + 1):
+        rounds = rnd
+        # 熔断或最后一轮：不再给工具，逼模型用已有信息给出文本回答
+        no_tools = forced_finish or (rnd == max_rounds)
+        resp = call_model(messages, config, tools=(None if no_tools else TOOLS))
+        if not resp.get("ok"):
+            return {"ok": False, "error": resp.get("error", "调用模型失败"), "trace": trace,
+                    "rounds": rounds, "usage": total_usage}
+        for k in total_usage:
+            total_usage[k] += (resp.get("usage") or {}).get(k, 0) or 0
+
+        tool_calls = resp.get("tool_calls") or []
+        if not tool_calls:
+            emit({"round": rnd, "type": "answer", "content": resp.get("content", "")})
+            return {"ok": True, "content": resp.get("content", ""), "trace": trace,
+                    "rounds": rounds, "usage": total_usage, "messages": messages}
+
+        emit({"round": rnd, "type": "decide",
+              "content": resp.get("content", "") or "模型决定调用工具"})
+        messages.append(resp["message"])
+
+        for tc in tool_calls:
+            fn = (tc.get("function") or {})
+            name = fn.get("name", "")
+            args_raw = fn.get("arguments", "")
+            emit({"round": rnd, "type": "tool_call", "name": name, "args": args_raw})
+            result = execute_tool(name, args_raw)
+            emit({"round": rnd, "type": "tool_result", "name": name, "result": result})
+            fail_streak = 0 if _result_usable(result) else fail_streak + 1
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id"),
+                "content": json.dumps(result, ensure_ascii=False)
+            })
+
+        if fail_streak >= FAIL_LIMIT and not forced_finish:
+            forced_finish = True
+            emit({"round": rnd, "type": "decide",
+                  "content": "连续 %d 次抓取失败，触发熔断，停止重试并收尾" % fail_streak})
+            messages.append({"role": "user",
+                             "content": "此前多次联网抓取都失败了。请立即停止再尝试新网址，"
+                                        "基于你已经获取到的信息（包括前面工具返回的内容）给出回答；"
+                                        "如果确实查不到，就如实说明并建议用户去官方渠道查询。现在请直接回答。"})
+        # 回到循环顶部，带着工具结果再问模型
+
+    # 跑满轮次仍未自然收尾：最后一次不给工具，拿已有信息强制总结
+    last = call_model(messages, config, tools=None)
+    if last.get("ok"):
+        for k in total_usage:
+            total_usage[k] += (last.get("usage") or {}).get(k, 0) or 0
+        emit({"round": rounds + 1, "type": "answer", "content": last.get("content", "")})
+        return {"ok": True, "content": last.get("content", ""), "trace": trace,
+                "rounds": rounds, "usage": total_usage, "messages": messages, "forced": True}
+    return {"ok": False, "error": last.get("error", "达到最大循环次数仍未得到回答"),
+            "trace": trace, "rounds": rounds, "usage": total_usage}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # 静默，界面更干净
+
+    def _send(self, status, obj, content_type="application/json; charset=utf-8"):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if not length:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            with open(os.path.join(BASE_DIR, "index.html"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/config":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            key = cfg.get("api_key", "")
+            masked = (key[:6] + "••••" + key[-4:]) if len(key) > 10 else ("已填写" if key else "")
+            tool_list = []
+            for t in TOOLS:
+                fn = t["function"]
+                desc = fn["description"]
+                kind = "通用兜底" if "通用工具" in desc else ("专用" if "专用工具" in desc else "")
+                tool_list.append({"name": fn["name"], "kind": kind, "description": desc})
+            self._send(200, {"config": cfg, "key_masked": masked, "has_key": bool(key),
+                             "modes": ANSWER_MODES, "tools": tool_list})
+        elif path == "/api/memories":
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            # 汇总所有标签及计数，供前端筛选栏展示
+            tag_count = {}
+            for m in mems:
+                for t in m.get("tags", []):
+                    tag_count[t] = tag_count.get(t, 0) + 1
+            all_tags = [{"name": t, "count": c} for t, c in sorted(tag_count.items(), key=lambda x: (-x[1], x[0]))]
+            save_json(MEM_FILE, mems)   # 把 normalize 补齐的字段写回，完成旧数据迁移
+            self._send(200, {"memories": mems, "layers": LAYER_LABELS,
+                             "all_tags": all_tags, "temp_ttl_days": TEMP_TTL_DAYS})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        data = self._body()
+        if path == "/api/config":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt"):
+                if k in data:
+                    cfg[k] = data[k]
+            save_json(CONFIG_FILE, cfg)
+            self._send(200, {"ok": True, "config": cfg})
+        elif path == "/api/memories":
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            clean, hits = sanitize_text(data.get("content", ""), _cfg_secrets())
+            lt = data.get("lifetime", "permanent")
+            if lt not in ("permanent", "temporary"):
+                lt = "permanent"
+            item = {
+                "id": uuid.uuid4().hex[:12],
+                "title": data.get("title", "未命名"),
+                "content": clean,
+                "layer": data.get("layer", "note"),
+                "include": bool(data.get("include", True)),
+                "pin": bool(data.get("pin", False)),
+                "tokens": estimate_tokens(clean),
+                "tags": sanitize_tags(data.get("tags", [])),
+                "lifetime": lt,
+                "created": datetime.now().isoformat(timespec="seconds")
+            }
+            normalize_memory(item)
+            mems.append(item)
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": True, "item": item, "sanitized": hits})
+        elif path == "/api/preview":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            question = data.get("question", "")
+            messages, stats, over = assemble(mems, question, cfg)
+            self._send(200, {"ok": True, "messages": messages, "stats": stats, "over_budget": over,
+                             "warning": ("已超出 token 预算，建议取消勾选一些条目" if over else "")})
+        elif path == "/api/chat":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            question = data.get("question", "")
+            messages, stats, over = assemble(mems, question, cfg)
+            use_tools = data.get("use_tools", True)
+            if use_tools:
+                result = agent_loop(messages, cfg)
+                result["tools_enabled"] = True
+            else:
+                result = call_model(messages, cfg)
+                result.setdefault("trace", [])
+                result.setdefault("rounds", 1)
+                result["tools_enabled"] = False
+                result["messages"] = messages
+            result["stats"] = stats
+            result["over_budget"] = over
+            self._send(200, result)
+        elif path == "/api/commit":
+            # 把一轮问答写回记忆池（写入前脱敏）
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            clean, hits = sanitize_text(data.get("content", ""), _cfg_secrets())
+            lt = data.get("lifetime", "temporary")   # 写回默认暂时，永久需用户明确选择
+            if lt not in ("permanent", "temporary"):
+                lt = "temporary"
+            item = {
+                "id": uuid.uuid4().hex[:12],
+                "title": data.get("title", "问答记录"),
+                "content": clean,
+                "layer": "history",
+                "include": False,   # 默认不纳入，避免污染后续
+                "pin": False,
+                "tokens": estimate_tokens(clean),
+                "tags": sanitize_tags(data.get("tags", ["问答"])),
+                "lifetime": lt,
+                "created": datetime.now().isoformat(timespec="seconds")
+            }
+            normalize_memory(item)
+            mems.append(item)
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": True, "item": item, "sanitized": hits})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_PUT(self):
+        path = urlparse(self.path).path
+        data = self._body()
+        if path.startswith("/api/memories/"):
+            mid = path.rsplit("/", 1)[-1]
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            found = False
+            hits = []
+            for m in mems:
+                if m["id"] == mid:
+                    for k in ("title", "layer", "include", "pin"):
+                        if k in data:
+                            m[k] = data[k]
+                    if "content" in data:
+                        clean, hits = sanitize_text(data["content"], _cfg_secrets())
+                        m["content"] = clean
+                    if "tags" in data:
+                        m["tags"] = sanitize_tags(data["tags"])
+                    if "lifetime" in data and data["lifetime"] in ("permanent", "temporary"):
+                        m["lifetime"] = data["lifetime"]
+                    normalize_memory(m)
+                    m["tokens"] = estimate_tokens(m.get("content", ""))
+                    found = True
+                    break
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": found, "sanitized": hits})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if path.startswith("/api/memories/"):
+            mid = path.rsplit("/", 1)[-1]
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            mems = [m for m in mems if m["id"] != mid]
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": True})
+        else:
+            self._send(404, {"error": "not found"})
+
+
+if __name__ == "__main__":
+    PORT = 8765
+    load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    load_json(MEM_FILE, DEFAULT_MEMORIES)
+    print("=" * 50)
+    print("用户可控上下文 Agent 原型已启动")
+    print("打开浏览器访问: http://127.0.0.1:%d" % PORT)
+    print("按 Ctrl+C 停止")
+    print("=" * 50)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+        server.shutdown()

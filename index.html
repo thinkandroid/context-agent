@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>上下文实验室 · 用户可控 Context Agent</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#ffffff; --ink:#1f2430; --muted:#6b7280; --line:#e6e8ec;
+    --brand:#4f46e5; --brand-soft:#eef0ff; --ok:#0f9d58; --warn:#d97706; --danger:#dc2626;
+    --pill:#f1f3f6; --shadow:0 1px 3px rgba(20,24,40,.06),0 6px 18px rgba(20,24,40,.04);
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6}
+  button{font-family:inherit;cursor:pointer}
+  .topbar{display:flex;align-items:center;gap:12px;padding:14px 22px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+  .topbar h1{font-size:16px;margin:0;font-weight:650}
+  .topbar .sub{color:var(--muted);font-size:12px}
+  .spacer{flex:1}
+  .badge{font-size:12px;padding:4px 10px;border-radius:20px;background:var(--pill);color:var(--muted)}
+  .badge.on{background:#e7f6ed;color:var(--ok)}
+  .btn{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:7px 13px;border-radius:8px;font-size:13px;transition:.15s}
+  .btn:hover{border-color:#c9ccd4;background:#fafbfc}
+  .btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .btn.primary:hover{background:#4338ca}
+  .btn.sm{padding:4px 9px;font-size:12px}
+  .btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+  .btn.danger{color:var(--danger)}
+  .wrap{display:grid;grid-template-columns:340px 1fr 360px;gap:16px;padding:18px 22px;max-width:1500px;margin:0 auto;align-items:start}
+  .col{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+  .col h2{font-size:13px;margin:0;padding:13px 16px;border-bottom:1px solid var(--line);color:var(--muted);font-weight:600;letter-spacing:.02em;display:flex;align-items:center;gap:8px}
+  .col h2 .n{background:var(--pill);border-radius:10px;padding:0 7px;font-size:11px;color:var(--muted)}
+  .pad{padding:14px 16px}
+  /* memory list */
+  .mem-list{max-height:56vh;overflow-x:hidden;overflow-y:auto;padding:8px}
+  .mem{border:1px solid var(--line);border-radius:10px;padding:10px 11px;margin-bottom:8px;background:#fff;transition:.15s}
+  .mem.off{opacity:.82}
+  .mem.in{background:var(--brand-soft);border-color:#c9c6ff}
+  .mem-top{display:flex;align-items:center;gap:8px}
+  .mem-title{font-weight:600;flex:1;min-width:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sw{position:relative;width:34px;height:19px;flex:none}
+  .sw input{opacity:0;width:0;height:0}
+  .sw .track{position:absolute;inset:0;background:#d7dae0;border-radius:20px;transition:.2s}
+  .sw .track::after{content:"";position:absolute;left:2px;top:2px;width:15px;height:15px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+  .sw input:checked+.track{background:var(--brand)}
+  .sw input:checked+.track::after{transform:translateX(15px)}
+  .tag{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--pill);color:var(--muted);white-space:nowrap}
+  .tag.system{background:#eef0ff;color:var(--brand)}
+  .tag.knowledge{background:#e7f4fb;color:#0b7285}
+  .tag.history{background:#fdf1e3;color:#b45309}
+  .tag.note{background:#eef7ee;color:#2f855a}
+  .tag.usertag{background:#f0f0f3;color:#555;cursor:pointer}
+  .tag.usertag:hover{background:#e4e4ea}
+  .life{font-size:10px;padding:2px 6px;border-radius:5px;white-space:nowrap}
+  .life.permanent{background:#eef0ff;color:var(--brand)}
+  .life.temporary{background:#fdf1e3;color:#b45309}
+  .mem.expired{opacity:.5;border-style:dashed}
+  @keyframes flashNew{0%{background:#fff3c4;border-color:var(--warn)}100%{background:#fff;border-color:var(--line)}}
+  .mem.flash{animation:flashNew 1.6s ease-out}
+  .expired-flag{font-size:10px;color:#b45309}
+  .filterbar{display:flex;flex-wrap:wrap;gap:5px;padding:8px 10px 2px}
+  .filterbar .chip{font-size:11px;padding:3px 8px;border-radius:12px;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
+  .filterbar .chip:hover{border-color:var(--brand)}
+  .filterbar .chip.active{background:var(--brand);color:#fff;border-color:var(--brand)}
+  .grp-label{font-size:11px;color:var(--muted);padding:6px 10px 2px;font-weight:500}
+  .pin{font-size:12px;color:var(--warn);border:none;background:transparent;padding:0 2px}
+  .pin.active{color:var(--brand)}
+  .mem-body{color:var(--muted);font-size:12.5px;margin:7px 0 6px;white-space:pre-wrap;word-break:break-word;max-height:80px;overflow:auto}
+  .mem-foot{display:flex;align-items:center;flex-wrap:wrap;gap:5px 6px;color:#9aa0aa;font-size:11px}
+  .mem-foot .btn{white-space:nowrap;flex:none}
+  .tok{font-family:var(--mono)}
+  .addform{border-top:1px solid var(--line);padding:12px 14px;background:#fafbfc}
+  .addform input[type=text],.addform textarea,.addform select,.setf input,.setf textarea,.setf select{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit;background:#fff;color:var(--ink)}
+  .addform input:focus,.addform textarea:focus,.setf input:focus,.setf textarea:focus{outline:none;border-color:var(--brand)}
+  .addform textarea{resize:vertical;min-height:52px;margin:7px 0}
+  .row{display:flex;gap:8px}
+  .row>*{flex:1}
+  .mini-label{font-size:11px;color:var(--muted);display:block;margin:6px 0 3px}
+  /* chat col */
+  .chat-q textarea{width:100%;min-height:96px;border:1px solid var(--line);border-radius:10px;padding:11px 12px;font-size:14px;font-family:inherit;resize:vertical;color:var(--ink)}
+  .chat-q textarea:focus{outline:none;border-color:var(--brand)}
+  .actions{display:flex;gap:8px;margin-top:10px}
+  .tools-row{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--muted)}
+  .tools-row b{color:var(--brand);font-family:var(--mono)}
+  .trace{margin-top:12px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .trace .th{font-size:11px;padding:6px 10px;background:#f7f8fa;border-bottom:1px solid var(--line);color:var(--muted)}
+  .trace .step{padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;display:flex;gap:8px;align-items:flex-start}
+  .trace .step:last-child{border-bottom:none}
+  .trace .dot{flex:none;width:18px;height:18px;border-radius:50%;font-size:10px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600}
+  .trace .decide .dot{background:var(--brand)}
+  .trace .tool_call .dot{background:var(--warn)}
+  .trace .tool_result .dot{background:var(--ok)}
+  .trace .answer-step .dot{background:#0b7285}
+  .trace .body{flex:1;min-width:0;word-break:break-word;white-space:pre-wrap}
+  .trace .body code{font-family:var(--mono);background:#f1f3f6;padding:1px 5px;border-radius:5px;font-size:11.5px}
+  .trace .label{font-size:11px;color:var(--muted);margin-right:4px}
+  .answer{margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:13px;background:#fafbfc;white-space:pre-wrap;word-break:break-word;min-height:56px;color:var(--ink)}
+  .answer.empty{color:#9aa0aa}
+  .answer.busy{color:#5b6470;font-style:italic}
+  /* markdown 渲染 */
+  .answer.md{white-space:normal}
+  .answer.md p{margin:.45em 0}
+  .answer.md h1,.answer.md h2,.answer.md h3,.answer.md h4{margin:.7em 0 .35em;line-height:1.35;color:var(--ink)}
+  .answer.md h1{font-size:1.35em}.answer.md h2{font-size:1.2em}.answer.md h3{font-size:1.08em}
+  .answer.md ul,.answer.md ol{margin:.4em 0;padding-left:1.5em}
+  .answer.md li{margin:.15em 0}
+  .answer.md strong{font-weight:700;color:#3730a3}
+  .answer.md em{font-style:italic}
+  .answer.md code{font-family:var(--mono);font-size:.9em;background:var(--pill);padding:1px 5px;border-radius:5px;color:#b91c1c}
+  .answer.md pre{background:#1f2430;color:#e8eaf0;padding:11px 13px;border-radius:8px;overflow-x:auto;margin:.6em 0;font-size:12.5px;line-height:1.55}
+  .answer.md pre code{background:transparent;color:inherit;padding:0;font-size:inherit}
+  .answer.md blockquote{margin:.5em 0;padding:2px 0 2px 12px;border-left:3px solid var(--brand);color:var(--muted)}
+  .answer.md hr{border:none;border-top:1px solid var(--line);margin:.8em 0}
+  .answer.md a{color:var(--brand);text-decoration:underline}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
+  .err{color:var(--danger);background:#fef2f2;border:1px solid #fecaca;padding:10px;border-radius:8px;margin-top:10px;font-size:13px}
+  .msg-note{font-size:12px;color:var(--muted);margin-top:10px}
+  /* preview col */
+  .budget{padding:13px 16px;border-bottom:1px solid var(--line)}
+  .budget .line{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:6px}
+  .bar{height:8px;background:var(--pill);border-radius:8px;overflow:hidden}
+  .bar>i{display:block;height:100%;background:var(--ok);border-radius:8px;transition:.3s}
+  .bar>i.warn{background:var(--warn)}
+  .bar>i.over{background:var(--danger)}
+  .warnbox{margin-top:8px;font-size:12px;color:var(--warn)}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:11px}
+  .stat{background:#fafbfc;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat .k{font-size:11px;color:var(--muted)}
+  .stat .v{font-size:17px;font-weight:650;font-family:var(--mono)}
+  .preview{padding:12px 16px;max-height:56vh;overflow:auto}
+  .pmsg{border:1px solid var(--line);border-radius:9px;margin-bottom:10px;overflow:hidden}
+  .pmsg .h{font-size:11px;padding:6px 10px;background:#f7f8fa;border-bottom:1px solid var(--line);color:var(--muted);display:flex;justify-content:space-between}
+  .pmsg .h.role-system{color:var(--brand)}
+  .pmsg .h.role-user{color:#0b7285}
+  .pmsg .c{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word;padding:10px;max-height:230px;overflow:auto;color:#374151}
+  .hint{font-size:12px;color:var(--muted);padding:0 16px 14px}
+  /* modal */
+  .mask{position:fixed;inset:0;background:rgba(20,24,40,.35);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
+  .mask.show{display:flex}
+  .modal{background:#fff;border-radius:16px;width:min(560px,100%);max-height:90vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.2)}
+  .modal h3{margin:0;padding:18px 22px;border-bottom:1px solid var(--line);font-size:15px}
+  .modal .body{padding:18px 22px}
+  .setf label{font-size:12px;color:var(--muted);display:block;margin:12px 0 5px}
+  .setf label:first-child{margin-top:0}
+  .modal .foot{padding:14px 22px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:8px}
+  .keyline{font-size:12px;color:var(--muted);background:#fafbfc;border:1px dashed var(--line);padding:8px 10px;border-radius:8px;margin-bottom:6px}
+  @media(max-width:1100px){.wrap{grid-template-columns:1fr 1fr}.col.preview-col{grid-column:1/-1}}
+  @media(max-width:720px){.wrap{grid-template-columns:1fr}.col.preview-col{grid-column:auto}}
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+</style>
+</head>
+<body>
+<h2 class="sr-only">用户可控上下文 Agent 原型：管理哪些记忆进入大模型上下文，并预览与提问</h2>
+
+<div class="topbar">
+  <h1>上下文实验室</h1>
+  <span class="sub">用户可控 Context Agent · 原型</span>
+  <span class="spacer"></span>
+  <span class="badge" id="keyBadge">未配置 Key</span>
+  <button class="btn" onclick="openSettings()">⚙ 设置</button>
+</div>
+
+<div class="wrap">
+  <!-- 左：记忆池 -->
+  <section class="col">
+    <h2>记忆池 <span class="n" id="memCount">0</span> <span class="spacer"></span> <span style="font-weight:400">勾选=进入上下文</span></h2>
+    <div class="filterbar" id="filterBar"></div>
+    <div class="mem-list" id="memList"></div>
+    <div class="addform">
+      <span class="mini-label">新增一条记忆</span>
+      <input type="text" id="nTitle" placeholder="标题，例如：我的写作偏好">
+      <textarea id="nContent" placeholder="内容……"></textarea>
+      <input type="text" id="nTags" placeholder="标签，逗号分隔（例如：项目A, 偏好）">
+      <div class="row">
+        <select id="nLayer">
+          <option value="system">常驻指令</option>
+          <option value="knowledge" selected>项目知识</option>
+          <option value="history">历史会话</option>
+          <option value="note">临时笔记</option>
+        </select>
+        <select id="nLife">
+          <option value="permanent" selected>永久记忆</option>
+          <option value="temporary">暂时记忆</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn primary" onclick="addMem()" style="flex:1">添加</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 中：问答 -->
+  <section class="col chat-q">
+    <h2>提问 <span class="spacer"></span> <span style="font-weight:400">先预览，再决定发不发</span></h2>
+    <div class="pad">
+      <textarea id="question" placeholder="输入你的问题……例如：明天北京天气怎么样？"></textarea>
+      <div class="tools-row">
+        <label class="sw"><input type="checkbox" id="useTools" checked><span class="track"></span></label>
+        <span id="toolsLabel">启用工具</span>
+      </div>
+      <div class="actions">
+        <button class="btn" onclick="doPreview()">① 预览组装</button>
+        <button class="btn primary" id="chatBtn" onclick="doChat()">② 发送并回答</button>
+      </div>
+      <div class="msg-note">「预览」不调用模型、不花钱；「发送」才会真正请求大模型。</div>
+      <div id="traceBox"></div>
+      <div class="answer empty" id="answer">回答会显示在这里。</div>
+      <div id="errBox"></div>
+      <div class="actions" id="commitRow" style="display:none">
+        <select id="commitLife" style="flex:0 0 auto;width:auto;padding:6px 8px;font-size:12px">
+          <option value="temporary" selected>存为暂时记忆</option>
+          <option value="permanent">存为永久记忆</option>
+        </select>
+        <button class="btn sm" onclick="commitAnswer()">＋ 存为记忆（默认不纳入）</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 右：组装预览 + 预算 -->
+  <section class="col preview-col">
+    <h2>将发送给大模型的内容</h2>
+    <div class="budget">
+      <div class="line"><span>Token 预算（估算）</span><span id="budgetTxt">0 / 8000</span></div>
+      <div class="bar"><i id="budgetBar" style="width:0%"></i></div>
+      <div class="warnbox" id="warnBox"></div>
+      <div class="stats">
+        <div class="stat"><div class="k">纳入 / 跳过</div><div class="v" id="statInc">0 / 0</div></div>
+        <div class="stat"><div class="k">合计 tokens</div><div class="v" id="statTok">0</div></div>
+      </div>
+    </div>
+    <div class="preview" id="preview">
+      <div class="hint">点击「预览组装」查看实际会发给模型的 messages。</div>
+    </div>
+    <div class="hint" id="incList"></div>
+  </section>
+</div>
+
+<!-- 设置弹窗 -->
+<div class="mask" id="mask">
+  <div class="modal">
+    <h3>模型与预算设置</h3>
+    <div class="body setf">
+      <div class="keyline" id="keyLine"></div>
+      <label>API Key（智谱 open.bigmodel.cn 创建，填入后点保存）</label>
+      <input type="text" id="sKey" placeholder="粘贴 API Key；留空则保留原值">
+      <label>接口地址 Base URL</label>
+      <input type="text" id="sUrl">
+      <label>模型名</label>
+      <input type="text" id="sModel" placeholder="glm-4.7-flash">
+      <label>Token 预算上限</label>
+      <input type="text" id="sBudget">
+      <label>回答模式（一键切换，也可直接编辑下方提示词）</label>
+      <div class="row" style="margin-bottom:4px">
+        <button class="btn sm" id="modeNormal" onclick="applyMode('normal')">宽松 · 正常回答（推荐）</button>
+        <button class="btn sm" id="modeStrict" onclick="applyMode('strict')">严格 · 只依据资料</button>
+      </div>
+      <label>系统提示词（每次都会带上）</label>
+      <textarea id="sPrompt" rows="4" oninput="highlightMode()"></textarea>
+    </div>
+    <div class="foot">
+      <button class="btn" onclick="closeSettings()">取消</button>
+      <button class="btn primary" onclick="saveSettings()">保存</button>
+    </div>
+  </div>
+</div>
+<!-- 记忆编辑弹窗（替代 prompt，避免 iframe 原生弹窗被拦截） -->
+<div class="mask" id="editMask">
+  <div class="modal">
+    <h3>编辑记忆</h3>
+    <div class="body setf">
+      <label>标题</label>
+      <input type="text" id="eTitle">
+      <label>内容</label>
+      <textarea id="eContent" rows="5"></textarea>
+      <label>层级</label>
+      <select id="eLayer">
+        <option value="system">常驻指令</option>
+        <option value="knowledge">项目知识</option>
+        <option value="history">历史会话</option>
+        <option value="note">临时笔记</option>
+      </select>
+      <label>标签（逗号分隔，留空清除）</label>
+      <input type="text" id="eTags">
+      <label>生命周期</label>
+      <select id="eLife">
+        <option value="permanent">永久记忆</option>
+        <option value="temporary">暂时记忆</option>
+      </select>
+    </div>
+    <div class="foot">
+      <button class="btn danger" id="eDelBtn">删除这条</button>
+      <span class="spacer"></span>
+      <button class="btn" onclick="closeEdit()">取消</button>
+      <button class="btn primary" onclick="saveEdit()">保存</button>
+    </div>
+  </div>
+</div>
+<!-- 删除确认弹窗（替代 confirm） -->
+<div class="mask" id="confirmMask">
+  <div class="modal" style="width:min(400px,100%)">
+    <h3 id="confirmTitle">确认删除</h3>
+    <div class="body" id="confirmBody" style="color:var(--muted)"></div>
+    <div class="foot">
+      <button class="btn" onclick="closeConfirm()">取消</button>
+      <button class="btn danger" onclick="doConfirm()">确认删除</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const LAYER = {system:'常驻指令',knowledge:'项目知识',history:'历史会话',note:'临时笔记'};
+let CONFIG = null, MEM = [], LAST = null, MODES = {};
+let ALL_TAGS = [], ACTIVE_TAG = null, GROUP_BY_TAG = false, TEMP_TTL = 30;
+
+async function api(path, opts={}, timeoutMs=180000){
+  const ctl = new AbortController();
+  const timer = setTimeout(()=>ctl.abort(), timeoutMs);
+  try{
+    const r = await fetch(path, {...opts, signal: ctl.signal});
+    return await r.json();
+  }catch(e){
+    if(e.name==='AbortError') return {ok:false, error:'请求超时（已等待超过 '+Math.round(timeoutMs/1000)+' 秒）。复合问题会多轮调用工具，可以简化问题或稍后重试。'};
+    return {ok:false, error:'网络错误：'+e.message};
+  }finally{
+    clearTimeout(timer);
+  }
+}
+const jopts = (method, body)=>({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+
+async function loadConfig(){
+  const d = await api('/api/config');
+  CONFIG = d.config;
+  MODES = d.modes || {};
+  const b = document.getElementById('keyBadge');
+  if(d.has_key){ b.textContent='Key '+d.key_masked; b.className='badge on'; }
+  else { b.textContent='未配置 Key'; b.className='badge'; }
+  const tools = d.tools || [];
+  const label = document.getElementById('toolsLabel');
+  if(label){
+    label.innerHTML = '启用工具 ' + tools.map(t=>
+      '<b>'+esc(t.name)+'</b>（'+esc(t.kind||'')+'）'
+    ).join('、');
+  }
+}
+async function loadMem(){
+  const d = await api('/api/memories');
+  MEM = d.memories;
+  ALL_TAGS = d.all_tags || [];
+  TEMP_TTL = d.temp_ttl_days || 30;
+  renderFilter();
+  renderMem();
+}
+function renderFilter(){
+  const bar = document.getElementById('filterBar');
+  let html = '<span class="chip'+(ACTIVE_TAG===null?' active':'')+'" onclick="setFilter(null)">全部 '+MEM.length+'</span>';
+  html += '<span class="chip'+(GROUP_BY_TAG?' active':'')+'" onclick="toggleGroup()">按标签分组</span>';
+  ALL_TAGS.forEach(t=>{
+    html += '<span class="chip'+(ACTIVE_TAG===t.name?' active':'')+'" onclick="setFilter(\''+esc(t.name)+'\')">#'+esc(t.name)+' '+t.count+'</span>';
+  });
+  bar.innerHTML = html;
+}
+function setFilter(tag){ ACTIVE_TAG = tag; renderFilter(); renderMem(); }
+function toggleGroup(){ GROUP_BY_TAG = !GROUP_BY_TAG; renderFilter(); renderMem(); }
+function memCard(m){
+  const life = m.lifetime || 'permanent';
+  const lifeLabel = life==='temporary' ? '暂时' : '永久';
+  const tags = (m.tags||[]).map(t=>'<span class="tag usertag" onclick="setFilter(\''+esc(t)+'\')">#'+esc(t)+'</span>').join('');
+  const expiredFlag = m.expired ? '<span class="expired-flag">已过期·可清理</span>' : '';
+  return `
+    <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}" data-id="${m.id}">
+      <div class="mem-top">
+        <label class="sw"><input type="checkbox" ${m.include?'checked':''} onchange="toggleInc('${m.id}',this.checked)"><span class="track"></span></label>
+        <span class="mem-title" title="${esc(m.title)}">${esc(m.title)}</span>
+        <button class="pin ${m.pin?'active':''}" title="常驻置顶" onclick="togglePin('${m.id}')">${m.pin?'★':'☆'}</button>
+      </div>
+      <div class="mem-body">${esc(m.content)}</div>
+      <div class="mem-foot">
+        <span class="life ${life}">${lifeLabel}</span>
+        <span class="tag ${m.layer}">${LAYER[m.layer]||m.layer}</span>
+        ${tags}
+        <span class="tok">~${m.tokens} tok</span>
+        ${expiredFlag}
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn ghost sm" onclick="editMem('${m.id}')">编辑</button>
+        <button class="btn ghost sm danger" onclick="delMem('${m.id}')">删除</button>
+      </div>
+    </div>`;
+}
+function renderMem(){
+  const box = document.getElementById('memList');
+  document.getElementById('memCount').textContent = MEM.length;
+  let list = ACTIVE_TAG ? MEM.filter(m=>(m.tags||[]).includes(ACTIVE_TAG)) : MEM.slice();
+
+  if(!GROUP_BY_TAG){
+    box.innerHTML = list.length ? list.map(memCard).join('') : '<div style="padding:14px;color:var(--muted);font-size:12px">没有匹配的记忆。</div>';
+    return;
+  }
+  const groups = {};
+  list.forEach(m=>{
+    const key = (m.tags&&m.tags[0]) || '未分组';
+    (groups[key] = groups[key] || []).push(m);
+  });
+  let html = '';
+  Object.keys(groups).sort().forEach(k=>{
+    html += '<div class="grp-label">#'+esc(k)+'（'+groups[k].length+'）</div>';
+    html += groups[k].map(memCard).join('');
+  });
+  box.innerHTML = html || '<div style="padding:14px;color:var(--muted);font-size:12px">没有匹配的记忆。</div>';
+}
+function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+/* 轻量 Markdown 渲染：块级 + 行内两级解析，先转义 HTML 防注入。零依赖。 */
+function mdRender(src){
+  if(!src) return '';
+  const lines = String(src).split(/\r?\n/);
+  const out = [];
+  let listType = null;   // 'ul' | 'ol' | null
+  const closeList = ()=>{ if(listType){ out.push('</'+listType+'>'); listType=null; } };
+
+  // 行内解析：t 为已转义的纯文本
+  function inline(t){
+    // 行内代码先占位，避免内部符号被后续规则处理
+    const codes=[];
+    t = t.replace(/`([^`]+)`/g, (m,c)=>{ codes.push('<code>'+c+'</code>'); return '\u0000'+(codes.length-1)+'\u0000'; });
+    // 链接 [text](url) —— url 做基本白名单，只放行 http/https，防 javascript: 注入
+    t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m,txt,url)=>{
+      const u = decodeURIComponent(url);
+      if(/^https?:\/\//i.test(u)) return '<a href="'+url+'" target="_blank" rel="noopener">'+txt+'</a>';
+      return txt;
+    });
+    // 加粗 / 斜体（星号与下划线）
+    t = t.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/__([^_]+)__/g,'<strong>$1</strong>');
+    t = t.replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>').replace(/(^|[^_])_([^_\n]+)_/g,'$1<em>$2</em>');
+    // 还原行内代码
+    t = t.replace(/\u0000(\d+)\u0000/g, (m,n)=>codes[+n]);
+    return t;
+  }
+
+  let i=0;
+  while(i<lines.length){
+    const line = lines[i];
+
+    // 代码块 ```
+    if(/^\s*```/.test(line)){
+      closeList();
+      const lang = line.replace(/^\s*```/,'').trim();
+      const buf=[]; i++;
+      while(i<lines.length && !/^\s*```/.test(lines[i])){ buf.push(lines[i]); i++; }
+      if(i<lines.length) i++; // 跳过收尾 ```
+      out.push('<pre'+(lang?' data-lang="'+esc(lang)+'"':'')+'><code>'+esc(buf.join('\n'))+'</code></pre>');
+      continue;
+    }
+    // 空行
+    if(/^\s*$/.test(line)){ closeList(); i++; continue; }
+    // 标题 # ~ ######
+    const hm = line.match(/^(#{1,6})\s+(.*)$/);
+    if(hm){ closeList(); const lv=hm[1].length; out.push('<h'+lv+'>'+inline(esc(hm[2]))+'</h'+lv+'>'); i++; continue; }
+    // 分隔线 --- / ***
+    if(/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)){ closeList(); out.push('<hr>'); i++; continue; }
+    // 引用 >
+    if(/^\s*>\s?/.test(line)){
+      closeList();
+      const buf=[];
+      while(i<lines.length && /^\s*>\s?/.test(lines[i])){ buf.push(esc(lines[i].replace(/^\s*>\s?/,''))); i++; }
+      out.push('<blockquote>'+inline(buf.join('<br>'))+'</blockquote>');
+      continue;
+    }
+    // 无序列表 [-*+] 或 有序列表 1.
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+    if(ul || ol){
+      const want = ul ? 'ul' : 'ol';
+      if(listType!==want){ closeList(); out.push('<'+want+'>'); listType=want; }
+      out.push('<li>'+inline(esc((ul||ol)[1]))+'</li>'); i++; continue;
+    }
+    // 普通段落：连续非空、非特殊行合并，单换行转 <br>
+    closeList();
+    const buf=[esc(line)]; i++;
+    while(i<lines.length && !/^\s*$/.test(lines[i]) && !/^\s*```/.test(lines[i]) && !/^#{1,6}\s/.test(lines[i]) && !/^\s*(?:-{3,}|\*{3,})\s*$/.test(lines[i]) && !/^\s*>\s?/.test(lines[i]) && !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+\.\s/.test(lines[i])){
+      buf.push(esc(lines[i])); i++;
+    }
+    out.push('<p>'+inline(buf.join('<br>'))+'</p>');
+  }
+  closeList();
+  return out.join('');
+}
+
+async function toggleInc(id,v){ await api('/api/memories/'+id, jopts('PUT',{include:v})); await loadMem(); refreshPreview(); }
+async function togglePin(id){ const m=MEM.find(x=>x.id===id); await api('/api/memories/'+id, jopts('PUT',{pin:!m.pin})); await loadMem(); refreshPreview(); }
+/* ---- 删除确认弹窗（替代原生 confirm，避免 iframe 拦截） ---- */
+let PENDING_DEL_ID = null;
+function askDel(id){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  PENDING_DEL_ID = id;
+  document.getElementById('confirmBody').textContent = '确定删除「'+m.title+'」吗？此操作不可撤销。';
+  document.getElementById('confirmMask').classList.add('show');
+}
+function closeConfirm(){ document.getElementById('confirmMask').classList.remove('show'); PENDING_DEL_ID=null; }
+async function doConfirm(){
+  if(!PENDING_DEL_ID) return;
+  const id = PENDING_DEL_ID;
+  closeConfirm();
+  await api('/api/memories/'+id,{method:'DELETE'});
+  await loadMem(); refreshPreview();
+}
+async function delMem(id){ askDel(id); }   // 兼容卡片 onclick
+
+/* ---- 编辑弹窗（替代 5 连 prompt） ---- */
+let EDIT_ID = null;
+function editMem(id){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  EDIT_ID = id;
+  document.getElementById('eTitle').value = m.title||'';
+  document.getElementById('eContent').value = m.content||'';
+  document.getElementById('eLayer').value = m.layer||'note';
+  document.getElementById('eTags').value = (m.tags||[]).join(', ');
+  document.getElementById('eLife').value = m.lifetime||'permanent';
+  document.getElementById('eDelBtn').onclick = ()=>{ closeEdit(); askDel(id); };
+  document.getElementById('editMask').classList.add('show');
+}
+function closeEdit(){ document.getElementById('editMask').classList.remove('show'); EDIT_ID=null; }
+async function saveEdit(){
+  if(!EDIT_ID) return;
+  const title = document.getElementById('eTitle').value.trim();
+  const content = document.getElementById('eContent').value.trim();
+  const layer = document.getElementById('eLayer').value;
+  const tg = document.getElementById('eTags').value.trim();
+  const lf = document.getElementById('eLife').value;
+  if(!content){ showErr('内容不能为空'); return; }
+  const id = EDIT_ID;
+  await api('/api/memories/'+id, jopts('PUT',{title:title||'未命名',content,layer,
+    tags:tg.split(/[,，]/).map(s=>s.trim()).filter(Boolean),
+    lifetime:(lf==='temporary'?'temporary':'permanent')}));
+  closeEdit(); await loadMem(); refreshPreview();
+}
+async function addMem(){
+  const title = document.getElementById('nTitle').value.trim();
+  const content = document.getElementById('nContent').value.trim();
+  const layer = document.getElementById('nLayer').value;
+  const tags = document.getElementById('nTags').value.trim();
+  const lifetime = document.getElementById('nLife').value;
+  if(!content){ alert('请填写内容'); return; }
+  const r = await api('/api/memories', jopts('POST',{title:title||'未命名',content,layer,include:true,tags,lifetime}));
+  if(r.sanitized && r.sanitized.length) alert('检测到敏感信息并已自动脱敏：'+r.sanitized.join('、'));
+  document.getElementById('nTitle').value=''; document.getElementById('nContent').value=''; document.getElementById('nTags').value='';
+  await loadMem(); refreshPreview();
+}
+
+function renderPreview(d){
+  const p = document.getElementById('preview');
+  p.innerHTML = '';
+  d.messages.forEach((m,i)=>{
+    const role = m.role==='system'?'system 消息（指令+已纳入记忆）':'user 消息（你的问题）';
+    const div = document.createElement('div');
+    div.className='pmsg';
+    div.innerHTML = `<div class="h role-${m.role}"><span>${i+1}. ${role}</span><span>~${m.content.length} 字</span></div><div class="c">${esc(m.content)}</div>`;
+    p.appendChild(div);
+  });
+  const s = d.stats;
+  document.getElementById('statInc').textContent = s.included_count+' / '+s.excluded_count;
+  document.getElementById('statTok').textContent = s.total_tokens;
+  document.getElementById('budgetTxt').textContent = s.total_tokens+' / '+s.budget;
+  const pct = Math.min(100, Math.round(s.total_tokens/s.budget*100));
+  const bar = document.getElementById('budgetBar');
+  bar.style.width = pct+'%';
+  bar.className = d.over_budget?'over':(pct>75?'warn':'');
+  document.getElementById('warnBox').textContent = d.warning||'';
+  document.getElementById('incList').innerHTML = s.included_items.length
+    ? '已纳入：'+s.included_items.map(x=>esc(x.title)+(x.pin?' ★':'')).join('、')
+    : '当前没有记忆进入上下文。';
+}
+
+async function doPreview(){
+  const q = document.getElementById('question').value.trim();
+  const d = await api('/api/preview', jopts('POST',{question:q}));
+  renderPreview(d);
+}
+async function refreshPreview(){ await doPreview(); }
+
+function clearErr(){document.getElementById('errBox').innerHTML='';}
+function showErr(msg){document.getElementById('errBox').innerHTML='<div class="err">'+esc(msg)+'</div>';}
+
+function renderTrace(steps){
+  const box = document.getElementById('traceBox');
+  if(!steps || !steps.length){ box.innerHTML=''; return; }
+  let h = '<div class="trace"><div class="th">执行轨迹 · '+steps.length+' 步</div>';
+  const ICON = {decide:'思', tool_call:'工', tool_result:'果', answer:'答'};
+  const NAME = {decide:'模型决策', tool_call:'调用工具', tool_result:'工具返回', answer:'最终回答'};
+  steps.forEach(s=>{
+    let body='';
+    if(s.type==='decide'){ body = '<span class="label">决定下一步：</span>'+esc(s.content); }
+    else if(s.type==='tool_call'){ body = '<span class="label">调用</span><code>'+esc(s.name)+'</code> <span class="label">参数</span><code>'+esc(s.args)+'</code>'; }
+    else if(s.type==='tool_result'){
+      let r = s.result||{};
+      let summary = r.ok===false ? ('失败：'+(r.error||'')) :
+        ('城市：'+(r.city||'')+' · '+((r.forecast||[]).map(f=>f.date+' '+f.weather+' '+f.min_c+'~'+f.max_c+'℃').join('；')));
+      body = '<span class="label">'+esc(s.name)+' 返回：</span>'+esc(summary);
+    }
+    else if(s.type==='answer'){ body = '<span class="label">给出回答</span>'; }
+    h += '<div class="step '+s.type+'"><span class="dot">'+ICON[s.type]+'</span><span class="body"><b>'+NAME[s.type]+'</b> · '+body+'</span></div>';
+  });
+  h += '</div>';
+  box.innerHTML = h;
+}
+
+let waitTicker = null;
+async function doChat(){
+  clearErr();
+  const q = document.getElementById('question').value.trim();
+  if(!q){ alert('请先输入问题'); return; }
+  const useTools = document.getElementById('useTools').checked;
+  const ans = document.getElementById('answer');
+  document.getElementById('traceBox').innerHTML='';
+  const btn = document.getElementById('chatBtn');
+  if(btn) btn.disabled = true;
+  let sec = 0;
+  ans.className='answer busy';
+  ans.textContent = useTools ? '准备中…（复合问题会多轮调用工具，请稍候）' : '思考中…';
+  clearInterval(waitTicker);
+  if(useTools){
+    waitTicker = setInterval(()=>{
+      sec++;
+      let msg = '模型工作中 · 已等待 '+sec+' 秒';
+      if(sec>20) msg += '（问题较复杂，可能正在多轮查询，请再等等）';
+      if(sec>60) msg += ' · 若长时间无响应可简化问题重试';
+      if(document.getElementById('answer').classList.contains('busy')){
+        document.getElementById('answer').textContent = msg;
+      }
+    }, 1000);
+  }
+  const d = await api('/api/chat', jopts('POST',{question:q, use_tools:useTools}));
+  clearInterval(waitTicker);
+  if(btn) btn.disabled = false;
+  ans.className='answer';
+  renderPreview(d);
+  renderTrace(d.trace);
+  if(!d.ok){ ans.className='answer empty'; ans.textContent='（未获得回答）'; showErr(d.error||'调用失败'); return; }
+  ans.innerHTML = mdRender(d.content);
+  ans.classList.add('md');
+  LAST = {question:q, answer:d.content};
+  document.getElementById('question').value = '';   // 回答完成后清空输入框，方便问下一个
+  document.getElementById('commitRow').style.display='flex';
+  let tail = '';
+  if(d.rounds) tail += '　轮次：'+d.rounds;
+  if(d.forced) tail += '（已触发失败熔断，基于已有信息回答）';
+  if(d.usage && d.usage.total_tokens) tail += '　本次 tokens：'+d.usage.total_tokens;
+  if(tail) document.getElementById('warnBox').textContent += tail;
+}
+async function commitAnswer(){
+  if(!LAST) return;
+  const content = '问：'+LAST.question+'\n答：'+LAST.answer;
+  const lifetime = document.getElementById('commitLife').value;
+  const r = await api('/api/commit', jopts('POST',{title:'问答 '+new Date().toLocaleString('zh-CN'),content,lifetime,tags:['问答']}));
+  document.getElementById('commitRow').style.display='none';
+  if(r.sanitized && r.sanitized.length) alert('已自动脱敏后保存，命中的敏感类型：'+r.sanitized.join('、'));
+  ACTIVE_TAG = null;   // 回到“全部”，确保新条目可见
+  GROUP_BY_TAG = false;
+  await loadMem(); refreshPreview();
+  // 滚动到新存的条目并高亮，避免它排在列表底部被忽略
+  if(r.ok && r.item && r.item.id){
+    const el = document.querySelector('.mem[data-id="'+r.item.id+'"]');
+    if(el){
+      el.scrollIntoView({behavior:'smooth', block:'nearest'});
+      el.classList.add('flash');
+    }
+  }
+}
+
+function highlightMode(){
+  const cur = document.getElementById('sPrompt').value;
+  const n = document.getElementById('modeNormal'), s = document.getElementById('modeStrict');
+  n.className = 'btn sm' + (MODES.normal && cur===MODES.normal ? ' primary':'');
+  s.className = 'btn sm' + (MODES.strict && cur===MODES.strict ? ' primary':'');
+}
+function applyMode(name){
+  if(MODES[name]) document.getElementById('sPrompt').value = MODES[name];
+  highlightMode();
+}
+function openSettings(){
+  document.getElementById('sKey').value='';
+  document.getElementById('sUrl').value=CONFIG.base_url;
+  document.getElementById('sModel').value=CONFIG.model;
+  document.getElementById('sBudget').value=CONFIG.budget;
+  document.getElementById('sPrompt').value=CONFIG.system_prompt||'';
+  document.getElementById('keyLine').textContent = (CONFIG.api_key ? ('当前已配置 Key，留空则保留原值') : '当前未配置 Key');
+  highlightMode();
+  document.getElementById('mask').classList.add('show');
+}
+function closeSettings(){ document.getElementById('mask').classList.remove('show'); }
+async function saveSettings(){
+  const body = {
+    base_url:document.getElementById('sUrl').value.trim(),
+    model:document.getElementById('sModel').value.trim(),
+    budget:Number(document.getElementById('sBudget').value)||8000,
+    system_prompt:document.getElementById('sPrompt').value
+  };
+  const k = document.getElementById('sKey').value.trim();
+  if(k) body.api_key = k;
+  await api('/api/config', jopts('POST',body));
+  closeSettings(); await loadConfig(); refreshPreview();
+}
+
+(async function init(){
+  await loadConfig();
+  await loadMem();
+  await refreshPreview();
+})();
+</script>
+</body>
+</html>
