@@ -10,6 +10,9 @@ _gen_test.py
 # 运行时会话历史（含对话内容，通过「导出备份」单独保存）
 data/session.json
 
+# 运行时模型清单缓存（由接口实时拉取，可通过「刷新列表」重建）
+data/models_cache.json
+
 # 系统文件
 .DS_Store
 Thumbs.db

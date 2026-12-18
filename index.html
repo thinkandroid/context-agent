@@ -201,6 +201,9 @@
   <span class="sub">用户可控 Context Agent · 原型</span>
   <span class="spacer"></span>
   <span class="badge" id="keyBadge">未配置 Key</span>
+  <span style="font-size:12px;color:var(--muted)">模型</span>
+  <select id="quickModel" onchange="quickModelChange(this.value)" title="快速切换当前模型"
+          style="width:auto;max-width:190px;padding:5px 8px;font-size:12px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)"></select>
   <button class="btn" onclick="openExport()">导出备份</button>
   <button class="btn" onclick="document.getElementById('importFile').click()">导入备份</button>
   <input type="file" id="importFile" accept=".json,application/json" style="display:none" onchange="onImportFile(this)">
@@ -323,8 +326,18 @@
       <input type="text" id="sKey" placeholder="粘贴 API Key；留空则保留原值">
       <label>接口地址 Base URL</label>
       <input type="text" id="sUrl">
-      <label>模型名</label>
-      <input type="text" id="sModel" placeholder="glm-4.7-flash">
+      <label>模型（接口真实清单，可切换 / 刷新 / 自定义）</label>
+      <div class="row" style="gap:6px;align-items:center">
+        <select id="sModel" onchange="onModelSel()" style="flex:1;min-width:0"></select>
+        <button type="button" class="btn sm" onclick="refreshModels(this)" style="flex:none">刷新列表</button>
+      </div>
+      <input type="text" id="sModelCustom" placeholder="自定义模型名（选中「自定义…」时填写）" style="display:none;margin-top:6px">
+      <div class="keyline" id="modelInfo" style="margin-top:8px"></div>
+      <div id="customModelList" style="font-size:11px;color:var(--muted);margin-top:6px"></div>
+      <div class="row" style="gap:6px;margin-top:6px;align-items:center">
+        <input type="text" id="newModelName" placeholder="添加自定义模型名，例如 glm-4.7-flash">
+        <button type="button" class="btn sm" onclick="addCustomModel()" style="flex:none">添加</button>
+      </div>
       <label>Token 预算上限</label>
       <input type="text" id="sBudget">
       <label>回答模式（一键切换，也可直接编辑下方提示词）</label>
@@ -443,6 +456,7 @@
 <script>
 const LAYER = {system:'常驻指令',knowledge:'项目知识',history:'历史会话',note:'临时笔记'};
 let CONFIG = null, MEM = [], LAST = null, MODES = {};
+let MODELS = [], MODEL_SOURCE = 'catalog', MODEL_UPDATED = '';
 let ALL_TAGS = [], ACTIVE_TAG = null, GROUP_BY_TAG = false, TEMP_TTL = 30;
 let VIEW = 'all', SORT = 'recent', SEARCH = '', PAGE = 1, PAGE_SIZE = 30, STATS = null;
 let RECS = [], REC_Q = '', REC_TIMER = null;
@@ -469,6 +483,10 @@ async function loadConfig(){
   const d = await api('/api/config');
   CONFIG = d.config;
   MODES = d.modes || {};
+  MODELS = d.models || [];
+  MODEL_SOURCE = d.model_source || 'catalog';
+  MODEL_UPDATED = d.model_updated || '';
+  renderQuickModel();
   const b = document.getElementById('keyBadge');
   if(d.has_key){ b.textContent='Key '+d.key_masked; b.className='badge on'; }
   else { b.textContent='未配置 Key'; b.className='badge'; }
@@ -1090,28 +1108,120 @@ function applyMode(name){
   if(MODES[name]) document.getElementById('sPrompt').value = MODES[name];
   highlightMode();
 }
+/* ---- 多模型可选：接口真实清单 + 快速切换 + 自定义 ---- */
+function modelSourceText(){
+  return MODEL_SOURCE==='live' ? '接口实时拉取' : (MODEL_SOURCE==='cache' ? '本地缓存（6 小时内）' : '内置兜底清单');
+}
+function modelOptionsHtml(){
+  return MODELS.map(m=>'<option value="'+esc(m.id)+'">'+esc(m.id)+(m.current?'（当前）':'')+(m.custom?' · 自定义':'')+'</option>').join('');
+}
+function renderQuickModel(){
+  const sel = document.getElementById('quickModel');
+  if(!sel || !CONFIG) return;
+  let html = modelOptionsHtml();
+  if(CONFIG.model && !MODELS.some(m=>m.id===CONFIG.model))
+    html = '<option value="'+esc(CONFIG.model)+'">'+esc(CONFIG.model)+'（当前）</option>' + html;
+  sel.innerHTML = html;
+  sel.value = CONFIG.model;
+}
+function renderModelInfo(){
+  const sel = document.getElementById('sModel'), info = document.getElementById('modelInfo');
+  if(!sel || !info) return;
+  const custom = sel.value==='__custom__';
+  const id = custom ? (document.getElementById('sModelCustom')||{}).value.trim() : sel.value;
+  const m = MODELS.find(x=>x.id===id);
+  info.textContent = (m ? m.id+' · '+m.note+' · '+m.ctx
+                        : (id ? '自定义模型 '+id+' · 说明以接口文档为准' : '请选择模型'))
+    + '　｜　清单来源：'+modelSourceText()+'，共 '+MODELS.length+' 个'
+    + (MODEL_UPDATED ? '（'+MODEL_UPDATED+' 更新）' : '');
+}
+function renderCustomModels(){
+  const box = document.getElementById('customModelList');
+  if(!box) return;
+  const cs = MODELS.filter(m=>m.custom);
+  box.innerHTML = cs.length
+    ? '自定义：'+cs.map(m=>esc(m.id)+' <button class="btn ghost sm" style="padding:0 4px;font-size:11px" onclick="delCustomModel(\''+esc(m.id)+'\')">删除</button>').join('、')
+    : '暂无自定义模型；接口未收录的模型可在这里添加。';
+}
+function initModelSelect(){
+  const sel = document.getElementById('sModel');
+  if(!sel || !CONFIG) return;
+  sel.innerHTML = modelOptionsHtml() + '<option value="__custom__">自定义模型名…</option>';
+  sel.value = CONFIG.model || '';
+  const customBox = document.getElementById('sModelCustom');
+  if(!sel.value){
+    sel.value = '__custom__';
+    if(customBox) customBox.value = CONFIG.model || '';
+  }
+  onModelSel(); renderCustomModels();
+}
+function onModelSel(){
+  const sel = document.getElementById('sModel'), box = document.getElementById('sModelCustom');
+  if(box) box.style.display = (sel && sel.value==='__custom__') ? 'block' : 'none';
+  renderModelInfo();
+}
+async function quickModelChange(v){
+  if(!v || !CONFIG || v===CONFIG.model) return;
+  const d = await api('/api/config', jopts('POST',{model:v}));
+  if(!d.ok){ showErr(d.error||'切换模型失败'); renderQuickModel(); return; }
+  await loadConfig(); refreshPreview();
+  sessNote('当前模型已切换为 '+v+'（右侧预览不变，下次发送生效）');
+}
+async function refreshModels(btn){
+  const old = btn.textContent; btn.disabled=true; btn.textContent='拉取中…';
+  try{
+    const d = await api('/api/models', jopts('POST',{refresh:true}));
+    if(!d.ok){ showErr(d.error||'刷新失败'); return; }
+    MODELS = d.models || []; MODEL_SOURCE = d.model_source; MODEL_UPDATED = d.model_updated || '';
+    renderQuickModel(); initModelSelect();
+    sessNote('已刷新模型清单：'+d.model_count+' 个，来源 '+modelSourceText());
+  }finally{ btn.disabled=false; btn.textContent=old; }
+}
+async function setCustomModels(list){
+  const d = await api('/api/config', jopts('POST',{custom_models:list}));
+  if(!d.ok){ showErr(d.error||'保存自定义模型失败'); return false; }
+  await loadConfig(); initModelSelect(); refreshPreview();
+  return true;
+}
+async function addCustomModel(){
+  const el = document.getElementById('newModelName'), v = (el.value||'').trim();
+  if(!v) return;
+  const list = MODELS.filter(m=>m.custom).map(m=>m.id);
+  if(!list.includes(v)) list.push(v);
+  if(await setCustomModels(list)){ el.value=''; sessNote('已添加自定义模型 '+v+'，可在下拉里选它'); }
+}
+async function delCustomModel(id){
+  const list = MODELS.filter(m=>m.custom && m.id!==id).map(m=>m.id);
+  if(await setCustomModels(list)) sessNote('已移除自定义模型 '+id);
+}
 function openSettings(){
   document.getElementById('sKey').value='';
   document.getElementById('sUrl').value=CONFIG.base_url;
-  document.getElementById('sModel').value=CONFIG.model;
   document.getElementById('sBudget').value=CONFIG.budget;
   document.getElementById('sPrompt').value=CONFIG.system_prompt||'';
+  initModelSelect();
   document.getElementById('keyLine').textContent = (CONFIG.api_key ? ('当前已配置 Key，留空则保留原值') : '当前未配置 Key');
   highlightMode();
   document.getElementById('mask').classList.add('show');
 }
 function closeSettings(){ document.getElementById('mask').classList.remove('show'); }
 async function saveSettings(){
+  const sel = document.getElementById('sModel');
+  let model = sel.value;
+  if(model==='__custom__') model = (document.getElementById('sModelCustom').value||'').trim();
+  if(!model) model = CONFIG.model;
   const body = {
     base_url:document.getElementById('sUrl').value.trim(),
-    model:document.getElementById('sModel').value.trim(),
+    model:model,
     budget:Number(document.getElementById('sBudget').value)||8000,
     system_prompt:document.getElementById('sPrompt').value
   };
   const k = document.getElementById('sKey').value.trim();
   if(k) body.api_key = k;
-  await api('/api/config', jopts('POST',body));
+  const d = await api('/api/config', jopts('POST',body));
+  if(!d.ok){ showErr(d.error||'保存失败'); return; }
   closeSettings(); await loadConfig(); refreshPreview();
+  sessNote('设置已保存，当前模型：'+model);
 }
 
 /* ---- 多轮会话历史（显式开关，默认关闭） ---- */

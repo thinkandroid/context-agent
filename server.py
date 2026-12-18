@@ -23,6 +23,7 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 MEM_FILE = os.path.join(DATA_DIR, "memories.json")
 SESSION_FILE = os.path.join(DATA_DIR, "session.json")
+MODEL_CACHE_FILE = os.path.join(DATA_DIR, "models_cache.json")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -44,6 +45,96 @@ ANSWER_MODES = {
     "normal": "参考下方资料（如有）回答问题。",
     "strict": "你是一个严谨的助手。请严格依据下面提供的【上下文资料】回答问题；如果资料中没有依据，就明确说明不知道，不要编造。"
 }
+
+# ============ 可选模型清单（真实接口优先，内置清单兜底） ============
+MODEL_CATALOG = [
+    # id, 中文说明, 上下文
+    ("glm-5.4", "最新旗舰 · Loop Transformer 架构，原生图像/视频/文件多模态，泛 Coding 强", "1M 上下文 / 128K 输出"),
+    ("glm-5.3-flashx-legal", "面向法律检索、合同审查与文书起草优化", "1M 上下文"),
+    ("glm-5.3-flashx", "GLM-5.3-Flash 的加速版，推理速度更快", "1M 上下文"),
+    ("glm-5.3-flash", "普惠前沿多模态模型，原生理解图片视频、快且省（本项目默认）", "1M 上下文 / 128K 输出"),
+    ("glm-5.3", "编程与智能体能力强，长程任务、复杂环境表现更好", "1M 上下文 / 128K 输出"),
+    ("glm-5.2", "编码、推理、智能体与长文写作", "1M 上下文"),
+    ("glm-5.1", "GLM-5 系列进阶版", "32K 以上分段计费"),
+    ("glm-5-turbo", "GLM-5 快速版", "32K 以上分段计费"),
+    ("glm-5", "GLM-5 基础版，通用对话与低成本任务", "32K 以上分段计费"),
+    ("glm-4.7", "上一代主力模型，稳定通用", "200K 上下文"),
+    ("glm-4.6", "上一代通用模型", "200K 上下文"),
+    ("glm-4.5", "早期 GLM-4.5", "128K 上下文"),
+    ("glm-4.5-air", "GLM-4.5 轻量版", "128K 上下文"),
+]
+MODEL_NOTES = {mid: {"note": note, "ctx": ctx} for mid, note, ctx in MODEL_CATALOG}
+MODEL_CACHE_TTL = 6 * 3600        # 实时清单缓存 6 小时，点「刷新列表」可强制拉取
+
+
+def _models_endpoint(base_url):
+    base = str(base_url or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base[:-len("/chat/completions")] + "/models"
+    return base + "/models"
+
+
+def fetch_live_models(config):
+    """用已配置的 Key 拉取接口真实可用的模型清单；失败返回 None。"""
+    key = str(config.get("api_key") or "").strip()
+    url = _models_endpoint(config.get("base_url"))
+    if not key or not url.startswith("http"):
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
+        created = {str(x.get("id")): int(x.get("created") or 0)
+                   for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")}
+        return {"ids": ids, "created": created, "endpoint": url} if ids else None
+    except Exception:
+        return None
+
+
+def model_list(config, refresh=False):
+    """返回给界面的可选模型清单；顺序按接口 created 倒序（新的在前）。"""
+    cache = load_json(MODEL_CACHE_FILE, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    age_ok = False
+    try:
+        age_ok = (datetime.now().timestamp() - float(cache.get("ts") or 0)) < MODEL_CACHE_TTL
+    except (ValueError, TypeError):
+        pass
+    live = None
+    if refresh or not age_ok or not cache.get("ids"):
+        live = fetch_live_models(config)
+        if live:
+            cache = {"ids": live["ids"], "created": live["created"],
+                     "endpoint": live["endpoint"], "ts": datetime.now().timestamp(),
+                     "updated_at": datetime.now().isoformat(timespec="seconds")}
+            save_json(MODEL_CACHE_FILE, cache)
+    source = "live" if live else ("cache" if cache.get("ids") else "catalog")
+    ids = list(cache.get("ids") or [x[0] for x in MODEL_CATALOG])
+    created = cache.get("created") or {}
+    for extra in list(config.get("custom_models") or []) + [config.get("model", "")]:
+        extra = str(extra or "").strip()
+        if extra and extra not in ids:
+            ids.append(extra)
+    ids.sort(key=lambda x: -int(created.get(x) or 0))
+    current = str(config.get("model") or "")
+    custom = set(str(x) for x in (config.get("custom_models") or []))
+    models = []
+    for mid in ids:
+        info = MODEL_NOTES.get(mid, {})
+        models.append({
+            "id": mid,
+            "note": info.get("note") or ("自定义模型" if mid in custom else "接口返回的模型，暂无中文说明"),
+            "ctx": info.get("ctx") or "以接口文档为准",
+            "current": mid == current,
+            "custom": mid in custom,
+            "created": int(created.get(mid) or 0)
+        })
+    return {"models": models, "model_source": source,
+            "model_updated": cache.get("updated_at") or "",
+            "model_endpoint": cache.get("endpoint") or _models_endpoint(config.get("base_url")),
+            "model_count": len(models)}
 
 # ============ 工具（Function Calling）============
 
@@ -1407,7 +1498,11 @@ class Handler(BaseHTTPRequestHandler):
                 kind = "通用兜底" if "通用工具" in desc else ("专用" if "专用工具" in desc else "")
                 tool_list.append({"name": fn["name"], "kind": kind, "description": desc})
             self._send(200, {"config": cfg, "key_masked": masked, "has_key": bool(key),
-                             "modes": ANSWER_MODES, "tools": tool_list})
+                             "modes": ANSWER_MODES, "tools": tool_list,
+                             **model_list(cfg)})
+        elif path == "/api/models":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            self._send(200, {"ok": True, **model_list(cfg)})
         elif path == "/api/session":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             self._send(200, {"ok": True, **session_state(cfg)})
@@ -1441,8 +1536,19 @@ class Handler(BaseHTTPRequestHandler):
                       "session_enabled", "session_rounds"):
                 if k in data:
                     cfg[k] = data[k]
+            if isinstance(data.get("custom_models"), list):
+                seen, clean = set(), []
+                for x in data["custom_models"]:
+                    s = str(x or "").strip()[:80]
+                    if s and s not in seen:
+                        seen.add(s)
+                        clean.append(s)
+                cfg["custom_models"] = clean
             save_json(CONFIG_FILE, cfg)
-            self._send(200, {"ok": True, "config": cfg})
+            self._send(200, {"ok": True, "config": cfg, **model_list(cfg)})
+        elif path == "/api/models":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            self._send(200, {"ok": True, **model_list(cfg, refresh=True)})
         elif path == "/api/memories":
             item, hits = append_memory(data, default_lifetime="permanent")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
@@ -1597,7 +1703,7 @@ class Handler(BaseHTTPRequestHandler):
             pcfg = payload.get("config") or {}
             if isinstance(pcfg, dict):
                 for k in ("base_url", "model", "temperature", "budget", "system_prompt",
-                          "session_enabled", "session_rounds"):
+                          "session_enabled", "session_rounds", "custom_models"):
                     if k in pcfg:
                         cfg[k] = pcfg[k]
                 if pcfg.get("api_key"):
