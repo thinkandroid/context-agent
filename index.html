@@ -203,17 +203,11 @@
         <button class="btn" onclick="doPreview()">① 预览组装</button>
         <button class="btn primary" id="chatBtn" onclick="doChat()">② 发送并回答</button>
       </div>
-      <div class="msg-note">「预览」不调用模型、不花钱；「发送」才会真正请求大模型。</div>
+      <div class="msg-note">「预览」不调用模型、不花钱；「发送」才会真正请求大模型。每轮成功问答会自动存为「暂时记忆」。</div>
       <div id="traceBox"></div>
       <div class="answer empty" id="answer">回答会显示在这里。</div>
       <div id="errBox"></div>
-      <div class="actions" id="commitRow" style="display:none">
-        <select id="commitLife" style="flex:0 0 auto;width:auto;padding:6px 8px;font-size:12px">
-          <option value="temporary" selected>存为暂时记忆</option>
-          <option value="permanent">存为永久记忆</option>
-        </select>
-        <button class="btn sm" onclick="commitAnswer()">＋ 存为记忆（默认不纳入）</button>
-      </div>
+      <div class="msg-note" id="saveNote" style="display:none"></div>
     </div>
   </section>
 
@@ -640,31 +634,28 @@ async function doChat(){
   ans.classList.add('md');
   LAST = {question:q, answer:d.content};
   document.getElementById('question').value = '';   // 回答完成后清空输入框，方便问下一个
-  document.getElementById('commitRow').style.display='flex';
-  let tail = '';
-  if(d.rounds) tail += '　轮次：'+d.rounds;
-  if(d.forced) tail += '（已触发失败熔断，基于已有信息回答）';
-  if(d.usage && d.usage.total_tokens) tail += '　本次 tokens：'+d.usage.total_tokens;
-  if(tail) document.getElementById('warnBox').textContent += tail;
-}
-async function commitAnswer(){
-  if(!LAST) return;
-  const content = '问：'+LAST.question+'\n答：'+LAST.answer;
-  const lifetime = document.getElementById('commitLife').value;
-  const r = await api('/api/commit', jopts('POST',{title:'问答 '+new Date().toLocaleString('zh-CN'),content,lifetime,tags:['问答']}));
-  document.getElementById('commitRow').style.display='none';
-  if(r.sanitized && r.sanitized.length) alert('已自动脱敏后保存，命中的敏感类型：'+r.sanitized.join('、'));
-  ACTIVE_TAG = null;   // 回到“全部”，确保新条目可见
-  GROUP_BY_TAG = false;
-  await loadMem(); refreshPreview();
-  // 滚动到新存的条目并高亮，避免它排在列表底部被忽略
-  if(r.ok && r.item && r.item.id){
-    const el = document.querySelector('.mem[data-id="'+r.item.id+'"]');
+  // 问答已由后端自动写为暂时记忆，这里只负责刷新列表并高亮新条目
+  const note = document.getElementById('saveNote');
+  note.style.display = 'block';
+  note.textContent = '本轮问答已自动存入记忆池（暂时记忆，默认不纳入上下文）。想长期保留，点左侧卡片「编辑」把生命周期改成永久。';
+  if(d.saved){
+    if(d.saved.sanitized && d.saved.sanitized.length){
+      note.textContent += ' 敏感信息已脱敏：'+d.saved.sanitized.join('、')+'。';
+    }
+    ACTIVE_TAG = null;   // 回到“全部”，确保新条目可见
+    GROUP_BY_TAG = false;
+    await loadMem(); refreshPreview();
+    const el = document.querySelector('.mem[data-id="'+d.saved.item.id+'"]');
     if(el){
       el.scrollIntoView({behavior:'smooth', block:'nearest'});
       el.classList.add('flash');
     }
   }
+  let tail = '';
+  if(d.rounds) tail += '　轮次：'+d.rounds;
+  if(d.forced) tail += '（已触发失败熔断，基于已有信息回答）';
+  if(d.usage && d.usage.total_tokens) tail += '　本次 tokens：'+d.usage.total_tokens;
+  if(tail) document.getElementById('warnBox').textContent += tail;
 }
 
 function highlightMode(){

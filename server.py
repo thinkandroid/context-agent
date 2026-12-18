@@ -405,6 +405,48 @@ def sanitize_tags(value):
     return out[:12]
 
 
+# 自动写入问答时的内容上限，避免长回答把记忆池撑爆
+AUTO_MEM_MAX_CHARS = 4000
+
+
+def _short_title(text, maxlen=24):
+    """用问题开头做标题，方便在记忆池里辨认。"""
+    s = re.sub(r"\s+", " ", str(text or "").strip())
+    return s if len(s) <= maxlen else s[:maxlen] + "…"
+
+
+def _clip_text(text, limit=AUTO_MEM_MAX_CHARS):
+    s = str(text or "")
+    return s if len(s) <= limit else s[:limit] + "\n…（内容过长，已截断）"
+
+
+def append_memory(data, default_lifetime="permanent"):
+    """向记忆池追加一条记忆，写入前脱敏。返回 (item, 命中的敏感类型)。"""
+    mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+    secrets = _cfg_secrets()
+    clean_title, _ = sanitize_text(str(data.get("title") or "未命名"), secrets)
+    clean, hits = sanitize_text(str(data.get("content") or ""), secrets)
+    lt = data.get("lifetime", default_lifetime)
+    if lt not in ("permanent", "temporary"):
+        lt = default_lifetime
+    item = {
+        "id": uuid.uuid4().hex[:12],
+        "title": clean_title or "未命名",
+        "content": clean,
+        "layer": data.get("layer", "note"),
+        "include": bool(data.get("include", True)),
+        "pin": bool(data.get("pin", False)),
+        "tokens": estimate_tokens(clean),
+        "tags": sanitize_tags(data.get("tags", [])),
+        "lifetime": lt,
+        "created": datetime.now().isoformat(timespec="seconds")
+    }
+    normalize_memory(item)
+    mems.append(item)
+    save_json(MEM_FILE, mems)
+    return item, hits
+
+
 def refresh_tokens(memories):
     for m in memories:
         normalize_memory(m)
@@ -663,26 +705,7 @@ class Handler(BaseHTTPRequestHandler):
             save_json(CONFIG_FILE, cfg)
             self._send(200, {"ok": True, "config": cfg})
         elif path == "/api/memories":
-            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
-            clean, hits = sanitize_text(data.get("content", ""), _cfg_secrets())
-            lt = data.get("lifetime", "permanent")
-            if lt not in ("permanent", "temporary"):
-                lt = "permanent"
-            item = {
-                "id": uuid.uuid4().hex[:12],
-                "title": data.get("title", "未命名"),
-                "content": clean,
-                "layer": data.get("layer", "note"),
-                "include": bool(data.get("include", True)),
-                "pin": bool(data.get("pin", False)),
-                "tokens": estimate_tokens(clean),
-                "tags": sanitize_tags(data.get("tags", [])),
-                "lifetime": lt,
-                "created": datetime.now().isoformat(timespec="seconds")
-            }
-            normalize_memory(item)
-            mems.append(item)
-            save_json(MEM_FILE, mems)
+            item, hits = append_memory(data, default_lifetime="permanent")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
         elif path == "/api/preview":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
@@ -708,29 +731,30 @@ class Handler(BaseHTTPRequestHandler):
                 result["messages"] = messages
             result["stats"] = stats
             result["over_budget"] = over
+            # 每轮成功问答自动写回记忆池，默认「暂时」且默认不纳入上下文。
+            # 只有回答成功且有内容时才写；失败不产生记忆垃圾。
+            if result.get("ok") and str(result.get("content") or "").strip():
+                item, hits = append_memory({
+                    "title": "问答：" + _short_title(question),
+                    "content": _clip_text("问：" + question + "\n答：" + result["content"]),
+                    "layer": "history",
+                    "include": False,
+                    "pin": False,
+                    "tags": ["问答"],
+                    "lifetime": "temporary"
+                }, default_lifetime="temporary")
+                result["saved"] = {"item": item, "sanitized": hits}
             self._send(200, result)
         elif path == "/api/commit":
-            # 把一轮问答写回记忆池（写入前脱敏）
-            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
-            clean, hits = sanitize_text(data.get("content", ""), _cfg_secrets())
-            lt = data.get("lifetime", "temporary")   # 写回默认暂时，永久需用户明确选择
-            if lt not in ("permanent", "temporary"):
-                lt = "temporary"
-            item = {
-                "id": uuid.uuid4().hex[:12],
+            # 兼容旧调用：把一轮问答写回记忆池（默认暂时）
+            item, hits = append_memory({
                 "title": data.get("title", "问答记录"),
-                "content": clean,
+                "content": data.get("content", ""),
                 "layer": "history",
-                "include": False,   # 默认不纳入，避免污染后续
-                "pin": False,
-                "tokens": estimate_tokens(clean),
-                "tags": sanitize_tags(data.get("tags", ["问答"])),
-                "lifetime": lt,
-                "created": datetime.now().isoformat(timespec="seconds")
-            }
-            normalize_memory(item)
-            mems.append(item)
-            save_json(MEM_FILE, mems)
+                "include": False,
+                "tags": data.get("tags", ["问答"]),
+                "lifetime": data.get("lifetime", "temporary")
+            }, default_lifetime="temporary")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
         else:
             self._send(404, {"error": "not found"})
