@@ -415,6 +415,10 @@
       <input type="text" id="tTopic">
       <label>内容提要（可自己改写；勾选用提要时只把这段送进 context）</label>
       <textarea id="tSummary" rows="7"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button type="button" class="btn sm" onclick="fillTopicSummary(this,false)">本地提要（免费，逐轮摘录）</button>
+        <button type="button" class="btn sm" onclick="fillTopicSummary(this,true)">AI 整合提要（融合成一段，调用模型）</button>
+      </div>
       <label class="chkline"><input type="checkbox" id="tUseSummary"> 用提要进入上下文（不勾则用全部轮次全文）</label>
       <div class="keyline" id="tInfo" style="margin-top:12px"></div>
     </div>
@@ -749,11 +753,17 @@ async function doConfirm(){
     return;
   } else if(p.kind==='session_merge'){
     const t = document.getElementById('mergeTopic');
-    const d = await api('/api/session/merge', jopts('POST',{ids:p.ids,topic:t?t.value:''}));
+    const useSum = !!(document.getElementById('mergeUseSummary')||{}).checked;
+    const ai = !!(document.getElementById('mergeAi')||{}).checked;
+    const d = await api('/api/session/merge', jopts('POST',{ids:p.ids,topic:t?t.value:'',use_summary:useSum,ai_summary:ai}));
     if(!d.ok){ showErr(d.error||'合并失败'); return; }
     SESSION_SEL.clear();
     await sessRefresh();
-    sessNote('已把 '+d.block.merged_count+' 轮合并为话题「'+d.block.topic+'」，现在只占 1 轮历史；可在卡片切换提要 / 全文或拆开还原。');
+    let msg = '已把 '+d.block.merged_count+' 轮合并为话题「'+d.block.topic+'」，现在只占 1 轮历史；'
+      + (d.block.use_summary?'进 context 的是提要':'进 context 的是多轮全文（可在卡片切换提要）');
+    if(ai && d.block.ai_summary) msg += '；AI 整合提要已生成并填入块内';
+    else if(ai && d.block.ai_error) msg += '；AI 整合提要失败：'+d.block.ai_error+'（已用免费本地提要）';
+    sessNote(msg);
     return;
   } else if(p.kind==='session_unmerge' || p.kind==='session_del'){
     const d = p.kind==='session_unmerge'
@@ -888,8 +898,12 @@ function renderPreview(d){
   p.innerHTML = '';
   d.messages.forEach((m,i)=>{
     const isLastUser = (m.role==='user' && i===d.messages.length-1);
+    const meta = (d.stats.history_meta||[])[Math.floor((i-2)/2)];
+    const tag = (m.role==='assistant' && meta && meta.type==='merged')
+      ? ' · 话题「'+(meta.topic||'')+'」· '+(meta.use_summary?'提要':'全文，'+meta.rounds+' 轮拼在一条里')
+      : '';
     const role = m.role==='system' ? 'system 消息（指令+已纳入记忆）'
-      : m.role==='assistant' ? 'assistant 消息（历史回答）'
+      : m.role==='assistant' ? 'assistant 消息（历史回答）'+tag
       : isLastUser ? 'user 消息（你的问题）' : 'user 消息（历史提问）';
     const div = document.createElement('div');
     div.className='pmsg';
@@ -1131,7 +1145,7 @@ function renderSessionList(){
   const d = SESSION || {enabled:false,rounds:3,items:[],all:[],total:0};
   const all = d.all || d.items || [];
   document.getElementById('sessionTip').textContent = d.enabled
-    ? '已开启：最近 '+d.items.length+' 条（合并块只占 1 条，但含多轮内容）作为 user/assistant 消息进入 context，可在右侧预览逐条查看。勾选相关轮点「合并选中」即可压成 1 个话题块。'
+    ? '已开启：最近 '+d.items.length+' 条（合并块只占 1 条，但含多轮内容）作为 user/assistant 消息进入 context。全文模式＝多轮原文按顺序拼进同一条 assistant 消息；切「用提要入上下文」后那条消息只发提要，才是真正的文字压缩。'
     : '当前关闭：历史问答仍然记录，但不会带入 context。打开提问区的开关即可启用。';
   document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
   document.getElementById('sessionList').innerHTML = all.length
@@ -1146,6 +1160,7 @@ function renderSessionList(){
           '<input type="checkbox" '+(SESSION_SEL.has(h.id)?'checked':'')+' onchange="toggleSessPick(\''+h.id+'\',this.checked)">'+
           '<div><div class="q" style="display:flex;align-items:center;gap:2px;flex-wrap:wrap">'+
             '<span class="sess-tag '+(merged?'merged':'')+'">'+(merged?'合并 · '+rounds.length+' 轮':'单轮')+'</span>'+
+            (merged?'<span class="sess-tag '+(h.use_summary?'active':'')+'">'+(h.use_summary?'提要模式':'全文模式')+'</span>':'')+
             (sessActive(h.id)?'<span class="sess-tag active">当前带入</span>':'')+
             '<b>'+(merged?'话题：'+esc(h.topic||''):'问：'+esc(h.question||''))+'</b></div>'+
             (merged?'<div class="a" style="color:var(--muted);margin-top:4px">'+qs+'</div>':'')+
@@ -1202,7 +1217,9 @@ function askMerge(){
     '<div class="setf" style="font-size:12px;color:var(--ink)">'+
     '<div style="margin-bottom:8px">选中的 '+SESSION_SEL.size+' 条会合成 1 个话题块，原文全部保留在块内，随时可「拆开还原」。</div>'+
     '<label>话题名</label><input type="text" id="mergeTopic" value="'+esc(guess)+'">'+
-    '<label class="chkline" style="color:var(--muted)!important">合并后默认用全文进入 context；可在卡片上切换为提要。</label></div>');
+    '<label class="chkline"><input type="checkbox" id="mergeUseSummary" checked> 用提要进入上下文（推荐：预览里看到的是压缩后的内容，而不是多轮全文拼接）</label>'+
+    '<label class="chkline"><input type="checkbox" id="mergeAi"> 同时生成「AI 整合提要」：把几轮内容融合成一段连贯叙述（会调用模型，消耗你自己的 key 一次请求）</label>'+
+    '<div class="keyline" style="margin-top:10px;color:var(--muted)!important">不勾第一项＝全文模式，context 里就是多轮原文按顺序拼在一起（占 token 多）；提要只影响进 context 的那一份，块内全文永不截断。</div></div>');
 }
 function askUnmerge(id){
   openConfirm('拆开话题块','把这个话题块还原成原来的独立轮次（内容不丢失）。','确认拆开',{kind:'session_unmerge',id});
@@ -1225,6 +1242,19 @@ function openTopic(id){
   document.getElementById('tUseSummary').checked = !!h.use_summary;
   document.getElementById('tInfo').textContent = '含 '+(h.rounds||[]).length+' 轮问答；全文永不截断，提要只影响进入 context 的那一份。';
   document.getElementById('topicMask').classList.add('show');
+}
+async function fillTopicSummary(btn, useAi){
+  if(!TOPIC_ID) return;
+  const old = btn.textContent; btn.disabled=true; btn.textContent='生成中…';
+  try{
+    const d = await api('/api/session/summary', jopts('POST',{id:TOPIC_ID,mode:useAi?'ai':'local'}));
+    if(!d.ok || !d.summary){ showErr(d.error||'生成提要失败'); return; }
+    document.getElementById('tSummary').value = d.summary;
+    document.getElementById('tUseSummary').checked = true;
+    document.getElementById('tInfo').textContent = useAi
+      ? '已用模型把多轮内容融合成一段（'+d.chars+' 字），点「保存」后才写入并进入 context。'
+      : '已生成免费本地提要（'+d.chars+' 字，逐轮摘录），可自己改写成一段连贯叙述；点「保存」后生效。';
+  }finally{ btn.disabled=false; btn.textContent=old; }
 }
 async function saveTopic(){
   const d = await api('/api/session/update', jopts('POST',{

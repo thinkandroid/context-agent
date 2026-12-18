@@ -844,7 +844,9 @@ def session_history(config):
     for h in st["items"]:
         if h.get("type") == "merged":
             q, a = _merged_pair(h)
-            out.append({"question": q, "answer": a, "type": "merged", "topic": h.get("topic")})
+            out.append({"question": q, "answer": a, "type": "merged", "topic": h.get("topic"),
+                        "use_summary": bool(h.get("use_summary")),
+                        "rounds": len(h.get("rounds") or [])})
         else:
             out.append({"question": h.get("question", ""), "answer": h.get("answer", ""), "type": "round"})
     return out
@@ -875,7 +877,38 @@ def record_session(question, answer):
     return len(items[-SESSION_MAX_KEEP:])
 
 
-def merge_session(ids, topic=None):
+def local_group_summary(rounds):
+    """免费兜底：逐轮抽取要点（不做融合，零模型调用）。"""
+    parts = ["【%d】%s" % (k + 1, extract_summary(r.get("question", ""), r.get("answer", ""), 160))
+             for k, r in enumerate(rounds)]
+    text = "\n".join(parts)
+    return text if len(text) <= SUMMARY_GROUP_MAX else text[:SUMMARY_GROUP_MAX - 1] + "…"
+
+
+def session_full_text(item):
+    """话题块的全部轮次原文，供模型读。"""
+    return "\n\n".join("【第 %d 轮】问：%s\n答：%s"
+                       % (k + 1, r.get("question", ""), r.get("answer", ""))
+                       for k, r in enumerate(item.get("rounds") or []))
+
+
+def ai_integrate_summary(text, config):
+    """把多轮问答融合成一段连贯提要（用用户自己的 key，显式点击才调用）。"""
+    raw = str(text or "")[:AI_SUMMARY_INPUT_MAX]
+    prompt = ("你是严谨的对话整理助手。下面是同一话题下连续多轮问答的全文。"
+              "请把它们融合成一段连贯的内容提要：按主题归纳，合并重复信息，"
+              "保留关键事实、数字、地名、推荐项与结论；不要按轮次逐条罗列，"
+              "不要出现「第1轮/第2轮」这类字样，不要添加原文没有的信息。只输出提要正文。")
+    resp = call_model([{"role": "system", "content": prompt},
+                       {"role": "user", "content": raw}], config)
+    if not resp.get("ok"):
+        return None, resp.get("error", "生成整合提要失败"), {}
+    summary = str(resp.get("content") or "").strip()[:SUMMARY_GROUP_MAX]
+    clean, _hits = sanitize_text(summary, _cfg_secrets())
+    return clean, None, resp.get("usage", {})
+
+
+def merge_session(ids, topic=None, use_summary=True):
     """把选中的若干轮合并成一个话题块；已有话题块参与合并时自动展开。"""
     wanted = set(str(x) for x in (ids or []))
     items = load_session()
@@ -888,17 +921,13 @@ def merge_session(ids, topic=None):
     for i in idxs:
         rounds.extend(_merged_rounds(items[i]))
     name = str(topic or "").strip()[:40] or _short_title(rounds[0]["question"], 16) or "未命名话题"
-    parts = ["【%d】%s" % (k + 1, extract_summary(r["question"], r["answer"], 160))
-             for k, r in enumerate(rounds)]
-    summary = "\n".join(parts)
-    if len(summary) > SUMMARY_GROUP_MAX:
-        summary = summary[:SUMMARY_GROUP_MAX - 1] + "…"
+    summary = local_group_summary(rounds)
     block = {
         "id": uuid.uuid4().hex[:12],
         "type": "merged",
         "topic": name,
         "summary": summary,
-        "use_summary": False,
+        "use_summary": bool(use_summary),
         "rounds": rounds,
         "merged_count": len(rounds),
         "ts": max((r["ts"] for r in rounds if r["ts"]), default=datetime.now().isoformat(timespec="seconds"))
@@ -1004,6 +1033,9 @@ def assemble(memories, question, config, history=None):
             "history_tokens": hist_tokens,
             "history_rounds": len(history),
             "history_groups": sum(1 for h in history if h.get("type") == "merged"),
+            "history_meta": [{"type": h.get("type"), "topic": h.get("topic"),
+                              "use_summary": h.get("use_summary"), "rounds": h.get("rounds")}
+                             for h in history],
             "total_tokens": estimate_tokens(full_system) + estimate_tokens(question) + hist_tokens,
             "budget": config.get("budget", 8000),
             "included_count": len(included),
@@ -1575,14 +1607,44 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(SESSION_FILE, payload["session"][-SESSION_MAX_KEEP:])
             self._send(200, {"ok": True, "mode": mode, "imported": len(incoming),
                              "total": len(merged), "stats": pool_stats(merged)})
+        elif path == "/api/session/summary":
+            # 生成整合提要，不写文件：先填进编辑框，由用户保存时一并提交
+            sid = str(data.get("id", ""))
+            items = load_session()
+            item = next((x for x in items if x["id"] == sid and x.get("type") == "merged"), None)
+            if not item:
+                self._send(200, {"ok": False, "error": "找不到这个话题块"})
+            elif data.get("mode") == "ai":
+                cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+                text, err, usage = ai_integrate_summary(session_full_text(item), cfg)
+                if err:
+                    self._send(200, {"ok": False, "error": err})
+                else:
+                    self._send(200, {"ok": True, "mode": "ai", "summary": text,
+                                     "usage": usage, "chars": len(text)})
+            else:
+                s = local_group_summary(item.get("rounds") or [])
+                self._send(200, {"ok": True, "mode": "local", "summary": s, "chars": len(s)})
         elif path == "/api/session/merge":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
-            block, err = merge_session(data.get("ids"), data.get("topic"))
+            use_summary = bool(data.get("use_summary", True))
+            want_ai = bool(data.get("ai_summary"))
+            block, err = merge_session(data.get("ids"), data.get("topic"), use_summary=use_summary or want_ai)
             if err:
                 self._send(200, {"ok": False, "error": err})
             else:
-                self._send(200, {"ok": True, "block": {"id": block["id"], "topic": block["topic"],
-                                                        "merged_count": block["merged_count"]},
+                ai_usage, ai_err = {}, None
+                if want_ai:
+                    text, ai_err, ai_usage = ai_integrate_summary(session_full_text(block), cfg)
+                    if not ai_err and text:
+                        update_session(block["id"], {"summary": text, "use_summary": True})
+                        block["summary"] = text
+                self._send(200, {"ok": True,
+                                 "block": {"id": block["id"], "topic": block["topic"],
+                                           "merged_count": block["merged_count"],
+                                           "use_summary": bool(block["use_summary"]),
+                                           "ai_summary": want_ai and not ai_err,
+                                           "ai_error": ai_err, "usage": ai_usage},
                                  **session_state(cfg)})
         elif path == "/api/session/unmerge":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
