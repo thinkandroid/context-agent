@@ -173,6 +173,7 @@
   .sess-tag{display:inline-block;font-size:10px;padding:2px 6px;border-radius:5px;background:#eef0ff;color:var(--brand);margin-right:6px}
   .sess-tag.active{background:#e7f7ee;color:#15803d}
   .sess-tag.merged{background:#fdf1e3;color:#b45309}
+  .sess-tag.off{background:#f3f4f6;color:var(--muted)}
   .sess-ops{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:7px;padding-top:6px;border-top:1px dashed var(--line);font-size:11px;color:var(--muted)}
   .sess-ops button{border:none;background:none;color:var(--brand);cursor:pointer;font-size:11px;padding:0}
   .sess-ops button.del{color:var(--danger)}
@@ -435,6 +436,8 @@
         <button class="btn ghost sm" onclick="selectAllSession()">全选</button>
         <button class="btn ghost sm" onclick="clearSessionSel()">清空选择</button>
         <span class="spacer" style="flex:1"></span>
+        <button class="btn ghost sm" onclick="includeSelected(true)">带入所选</button>
+        <button class="btn ghost sm" onclick="includeSelected(false)">移出所选</button>
         <span id="selCount" style="font-size:12px;color:var(--muted)">已选 0 条</span>
       </div>
       <div id="sessionList" style="max-height:46vh;overflow:auto"></div>
@@ -712,7 +715,8 @@ function mdRender(src){
     t = t.replace(/`([^`]+)`/g, (m,c)=>{ codes.push('<code>'+c+'</code>'); return '\u0000'+(codes.length-1)+'\u0000'; });
     // 链接 [text](url) —— url 做基本白名单，只放行 http/https，防 javascript: 注入
     t = t.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m,txt,url)=>{
-      const u = decodeURIComponent(url);
+      let u = url;
+      try { u = decodeURIComponent(url); } catch(e) { return txt; }  // 畸形 % 不让整段回答渲染失败
       if(/^https?:\/\//i.test(u)) return '<a href="'+url+'" target="_blank" rel="noopener">'+txt+'</a>';
       return txt;
     });
@@ -773,7 +777,11 @@ function mdRender(src){
   return out.join('');
 }
 
-async function toggleInc(id,v){ await api('/api/memories/'+id, jopts('PUT',{include:v})); await loadMem(); refreshPreview(); }
+async function toggleInc(id,v){
+  const d = await api('/api/memories/'+id, jopts('PUT',{include:v}));
+  if(d && d.ok===false) showErr('更新失败：'+(d.error||'未找到该记忆'));
+  await loadMem(); refreshPreview();
+}
 async function togglePin(id){ const m=MEM.find(x=>x.id===id); await api('/api/memories/'+id, jopts('PUT',{pin:!m.pin})); await loadMem(); refreshPreview(); }
 /* ---- 删除确认弹窗（替代原生 confirm，避免 iframe 拦截） ---- */
 let PENDING = null;   // {kind:'delete'|'batch', id?, action?, text}
@@ -954,17 +962,24 @@ function renderPreview(d){
   const p = document.getElementById('preview');
   p.innerHTML = '';
   d.messages.forEach((m,i)=>{
-    const isLastUser = (m.role==='user' && i===d.messages.length-1);
-    const meta = (d.stats.history_meta||[])[Math.floor((i-2)/2)];
-    const tag = (m.role==='assistant' && meta && meta.type==='merged')
+    const content = (m.content==null) ? '' : String(m.content);
+    const lastIdx = d.messages.length-1;
+    const isLastUser = (m.role==='user' && i===lastIdx);
+    // 只有历史区的 assistant 消息才对应 history_meta，工具/异常消息不套用索引
+    const meta = (m.role==='assistant' && i>=2 && i<lastIdx)
+      ? (d.stats.history_meta||[])[Math.floor((i-2)/2)] : null;
+    const tag = (meta && meta.type==='merged')
       ? ' · 话题「'+(meta.topic||'')+'」· '+(meta.use_summary?'提要':'全文，'+meta.rounds+' 轮拼在一条里')
       : '';
     const role = m.role==='system' ? 'system 消息（指令+已纳入记忆）'
       : m.role==='assistant' ? 'assistant 消息（历史回答）'+tag
-      : isLastUser ? 'user 消息（你的问题）' : 'user 消息（历史提问）';
+      : m.role==='tool' ? 'tool 消息（工具结果，不计入组装预算）'
+      : isLastUser ? 'user 消息（你的问题）'
+      : m.role==='user' ? 'user 消息（历史提问）'
+      : esc(m.role)+' 消息';
     const div = document.createElement('div');
     div.className='pmsg';
-    div.innerHTML = `<div class="h role-${m.role}"><span>${i+1}. ${role}</span><span>~${m.content.length} 字</span></div><div class="c">${esc(m.content)}</div>`;
+    div.innerHTML = `<div class="h role-${esc(m.role||'other')}"><span>${i+1}. ${role}</span><span>~${content.length} 字</span></div><div class="c">${esc(content)}</div>`;
     p.appendChild(div);
   });
   const s = d.stats;
@@ -1014,7 +1029,8 @@ async function loadRecs(){
 }
 async function toggleRec(id,v){
   const r = RECS.find(x=>x.id===id); if(r) r.include=v;
-  await api('/api/memories/'+id, jopts('PUT',{include:v}));
+  const d = await api('/api/memories/'+id, jopts('PUT',{include:v}));
+  if(d && d.ok===false) showErr('更新失败：'+(d.error||'未找到该记忆'));
   await loadMem(); refreshPreview();
 }
 async function adoptRecs(){
@@ -1105,7 +1121,7 @@ async function applyChatResult(d, q){
   if(d.messages) renderPreview(d);
   renderTrace(d.trace);
   if(!d.ok){ ans.className='answer empty'; ans.textContent='（未获得回答）'; showErr(d.error||'调用失败'); return; }
-  ans.innerHTML = mdRender(d.content);
+  try { ans.innerHTML = mdRender(d.content); } catch(e) { ans.textContent = d.content||''; }
   ans.classList.add('md');
   LAST = {question:q, answer:d.content};
   document.getElementById('question').value = '';   // 回答完成后清空输入框，方便问下一个
@@ -1115,7 +1131,7 @@ async function applyChatResult(d, q){
   const note = document.getElementById('saveNote');
   note.style.display = 'block';
   note.textContent = d.saved && d.saved.merged
-    ? '本轮问题与已有记忆重复，答案已合并进原条目（全文保留），未新增卡片。'
+    ? '本轮问题与已有记忆重复，新答案已合并进原条目（全文保留），未新增卡片；你原先的勾选、永久/暂时、归档状态都保留。'
     : '本轮问答已全文存入记忆池（暂时记忆，默认不纳入上下文），并自动生成内容提要，默认用提要进入上下文。可在卡片上展开全文、切换「用提要入上下文」，或点「编辑」改写提要 / 改成永久。';
   if(d.saved){
     if(d.saved.sanitized && d.saved.sanitized.length){
@@ -1357,7 +1373,7 @@ async function loadSession(){
   if(sel) sel.value = String(d.rounds);
   const info = document.getElementById('sessionInfo');
   if(info) info.textContent = d.enabled
-    ? '已开启 · 带入 '+d.items.length+' 轮（已记录 '+d.total+' 轮'+(d.merged_count?'，含 '+d.merged_count+' 个话题块':'')+'）'
+    ? '已开启 · 带入 '+(d.selected||d.items||[]).length+' 条（窗口 '+(d.items||[]).length+' 条，已记录 '+d.total+' 轮'+(d.merged_count?'，含 '+d.merged_count+' 个话题块':'')+'）'
     : '默认关闭，不占 context';
 }
 async function toggleSession(v){
@@ -1369,7 +1385,7 @@ async function setSessionRounds(v){
   await loadSession(); refreshPreview();
 }
 async function sessRefresh(){ await loadSession(); renderSessionList(); refreshPreview(); }
-function sessActive(id){ return (SESSION && SESSION.items || []).some(x=>x.id===id); }
+function sessActive(id){ return !!(SESSION && SESSION.enabled && (SESSION.selected_ids||[]).includes(id)); }
 function sessNote(msg){
   const n = document.getElementById('saveNote');
   if(n){ n.style.display='block'; n.textContent = msg; }
@@ -1378,7 +1394,7 @@ function renderSessionList(){
   const d = SESSION || {enabled:false,rounds:3,items:[],all:[],total:0};
   const all = d.all || d.items || [];
   document.getElementById('sessionTip').textContent = d.enabled
-    ? '已开启：最近 '+d.items.length+' 条（合并块只占 1 条，但含多轮内容）作为 user/assistant 消息进入 context。全文模式＝多轮原文按顺序拼进同一条 assistant 消息；切「用提要入上下文」后那条消息只发提要，才是真正的文字压缩。'
+    ? '已开启：轮数窗口内 '+d.items.length+' 条，其中你勾选的 '+(d.selected||[]).length+' 条作为 user/assistant 消息进入 context。左侧勾选框用于「合并 / 批量操作」，卡片下方「带入 context」用于逐条决定进不进上下文；全文模式＝多轮原文按顺序拼进同一条 assistant 消息，切「用提要入上下文」才是真正的文字压缩。'
     : '当前关闭：历史问答仍然记录，但不会带入 context。打开提问区的开关即可启用。';
   document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
   document.getElementById('sessionList').innerHTML = all.length
@@ -1395,11 +1411,13 @@ function renderSessionList(){
             '<span class="sess-tag '+(merged?'merged':'')+'">'+(merged?'合并 · '+rounds.length+' 轮':'单轮')+'</span>'+
             (merged?'<span class="sess-tag '+(h.use_summary?'active':'')+'">'+(h.use_summary?'提要模式':'全文模式')+'</span>':'')+
             (sessActive(h.id)?'<span class="sess-tag active">当前带入</span>':'')+
+            (h.include===false?'<span class="sess-tag off">已移出</span>':'')+
             '<b>'+(merged?'话题：'+esc(h.topic||''):'问：'+esc(h.question||''))+'</b></div>'+
             (merged?'<div class="a" style="color:var(--muted);margin-top:4px">'+qs+'</div>':'')+
             '<div class="a">'+body+'</div>'+
             '<div class="ts">'+esc(h.ts||'')+'</div>'+
             '<div class="sess-ops">'+
+              '<label title="逐条决定这条历史是否进入 context"><input type="checkbox" '+(h.include!==false?'checked':'')+' onchange="toggleSessInclude(\''+h.id+'\',this.checked)">带入 context</label>'+
               (merged
                 ? '<button onclick="openTopic(\''+h.id+'\')">编辑话题 / 提要</button>'+
                   '<label><input type="checkbox" '+(h.use_summary?'checked':'')+' onchange="toggleTopicSummary(\''+h.id+'\',this.checked)">用提要入上下文</label>'+
@@ -1414,6 +1432,18 @@ async function openSession(){ await loadSession(); renderSessionList(); document
 function toggleSessPick(id,v){
   if(v) SESSION_SEL.add(id); else SESSION_SEL.delete(id);
   document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
+}
+async function toggleSessInclude(id,v){
+  const d = await api('/api/session/include', jopts('POST',{ids:[id],include:v}));
+  if(!d.ok){ showErr('设置失败'); return; }
+  await sessRefresh();
+}
+async function includeSelected(v){
+  if(!SESSION_SEL.size){ showErr('请先在左侧勾选要操作的条目'); return; }
+  const d = await api('/api/session/include', jopts('POST',{ids:[...SESSION_SEL],include:v}));
+  if(!d.ok){ showErr('设置失败'); return; }
+  await sessRefresh();
+  sessNote('已把 '+d.affected+' 条历史'+(v?'带入':'移出')+' context，预览已刷新；左侧勾选仍保留用于合并。');
 }
 function selectAllSession(){ (SESSION.all||[]).forEach(x=>SESSION_SEL.add(x.id)); renderSessionList(); }
 function clearSessionSel(){ SESSION_SEL.clear(); renderSessionList(); }

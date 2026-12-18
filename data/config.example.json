@@ -1,0 +1,25 @@
+{
+  "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+  "api_key": "",
+  "model": "glm-5.3-flash",
+  "temperature": 0.7,
+  "budget": 8000,
+  "system_prompt": "参考下方资料（如有）回答问题。",
+  "session_enabled": false,
+  "session_rounds": 3,
+  "custom_models": [],
+  "active_provider_id": "zhipu",
+  "providers": [
+    {
+      "id": "zhipu",
+      "preset": "zhipu",
+      "name": "智谱 GLM",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      "api_key": "",
+      "models_endpoint": "https://open.bigmodel.cn/api/paas/v4/models",
+      "sample_model": "glm-5.3-flash",
+      "last_model": "glm-5.3-flash",
+      "note": "GLM 系列，OpenAI 兼容"
+    }
+  ]
+}

@@ -96,6 +96,56 @@ def _preset_for_url(url):
     return "custom"
 
 
+# 环境变量里的 Key 优先级高于配置文件，且不落盘（避免明文 Key 进入 data/ 与 git）
+ENV_KEY_NAMES = ("CONTEXT_AGENT_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY")
+
+
+def as_bool(v):
+    """前端偶尔会传字符串 "false"，bool("false") 会误判成 True。"""
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "false", "0", "no", "off", "null")
+    return bool(v)
+
+
+def _env_api_key():
+    for name in ENV_KEY_NAMES:
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def load_config():
+    """读取配置；设置了环境变量时用环境变量覆盖当前生效的 api_key（不写文件）。"""
+    cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    if not isinstance(cfg, dict):
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    env_key = _env_api_key()
+    if env_key:
+        cfg["api_key"] = env_key
+        pid = cfg.get("active_provider_id")
+        for p in (cfg.get("providers") or []):
+            if isinstance(p, dict) and p.get("id") == pid:
+                p["api_key"] = env_key
+    return cfg
+
+
+def save_config(cfg):
+    """写回配置；密钥来自环境变量时，文件中的 Key 字段保持原值，不把环境变量落盘。"""
+    out = dict(cfg)
+    if _env_api_key():
+        raw = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+        if not isinstance(raw, dict):
+            raw = {}
+        out["api_key"] = str(raw.get("api_key") or "")
+        raw_keys = {p.get("id"): p.get("api_key", "")
+                    for p in (raw.get("providers") or []) if isinstance(p, dict)}
+        out["providers"] = [dict(p, api_key=str(raw_keys.get(p.get("id"), "") or ""))
+                            if isinstance(p, dict) else p
+                            for p in (out.get("providers") or [])]
+    save_json(CONFIG_FILE, out)
+
+
 def normalize_providers(cfg):
     """旧配置一次性迁移为服务商列表；返回更新后的配置（可能落盘）。"""
     providers = cfg.get("providers")
@@ -112,7 +162,7 @@ def normalize_providers(cfg):
                       "note": p["note"]}]
         cfg["providers"] = providers
         cfg["active_provider_id"] = preset
-        save_json(CONFIG_FILE, cfg)
+        save_config(cfg)
     else:
         providers = [dict(p) for p in providers if isinstance(p, dict)]
         cfg["providers"] = providers
@@ -138,7 +188,7 @@ def apply_provider(cfg, pid, providers=None):
     if model:
         cfg["model"] = model
     cfg["providers"] = providers
-    save_json(CONFIG_FILE, cfg)
+    save_config(cfg)
     return cfg, p
 
 
@@ -698,7 +748,7 @@ def sanitize_text(text, extra_secrets=None):
 
 def _cfg_secrets():
     """从配置中取出需要精确脱敏的值（当前 Key + 所有服务商的 Key）。"""
-    cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    cfg = load_config()
     keys = [str(cfg.get("api_key") or "")]
     for p in (cfg.get("providers") or []):
         if isinstance(p, dict):
@@ -1016,6 +1066,8 @@ def normalize_session(items):
             n.setdefault("question", "")
             n.setdefault("answer", "")
             n.setdefault("ts", "")
+        # 是否带入 context 由用户逐条勾选；旧数据缺字段一律视为「带入」
+        n["include"] = bool(n.get("include", True))
         out.append(n)
     return out, changed
 
@@ -1040,23 +1092,29 @@ def session_state(config):
         rounds = 3
     items = load_session()
     active = items[-rounds:] if rounds else []
+    # 窗口内还要再看用户逐条勾选，才真正进入 context
+    selected = [x for x in active if x.get("include", True)]
     return {
         "enabled": bool(config.get("session_enabled", False)),
         "rounds": rounds,
         "items": active,
+        "selected": selected,
+        "selected_ids": [x["id"] for x in selected],
         "all": items,
         "total": len(items),
-        "merged_count": sum(1 for x in items if x.get("type") == "merged")
+        "merged_count": sum(1 for x in items if x.get("type") == "merged"),
+        "excluded_count": sum(1 for x in items if not x.get("include", True))
     }
 
 
 def session_history(config):
-    """实际要带入 messages 的历史轮次；开关关闭时为空。合并块按当前提要/全文设置展开。"""
+    """实际要带入 messages 的历史轮次；需开关开启 + 在轮数窗口内 + 用户逐条勾选。
+    合并块按当前提要/全文设置展开。"""
     st = session_state(config)
     if not st["enabled"]:
         return []
     out = []
-    for h in st["items"]:
+    for h in st["selected"]:
         if h.get("type") == "merged":
             q, a = _merged_pair(h)
             out.append({"question": q, "answer": a, "type": "merged", "topic": h.get("topic"),
@@ -1087,6 +1145,7 @@ def record_session(question, answer):
     items = load_session()
     items.append({"id": uuid.uuid4().hex[:12], "type": "round",
                   "question": str(question or ""), "answer": str(answer or ""),
+                  "include": True,
                   "ts": datetime.now().isoformat(timespec="seconds")})
     save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
     return len(items[-SESSION_MAX_KEEP:])
@@ -1143,6 +1202,8 @@ def merge_session(ids, topic=None, use_summary=True):
         "topic": name,
         "summary": summary,
         "use_summary": bool(use_summary),
+        # 只要被合并的轮里有任一带入，话题块就继续带入
+        "include": any(items[i].get("include", True) for i in idxs),
         "rounds": rounds,
         "merged_count": len(rounds),
         "ts": max((r["ts"] for r in rounds if r["ts"]), default=datetime.now().isoformat(timespec="seconds"))
@@ -1167,7 +1228,8 @@ def unmerge_session(sid):
     if item.get("type") != "merged":
         return False
     restored = [{"id": uuid.uuid4().hex[:12], "type": "round",
-                 "question": r["question"], "answer": r["answer"], "ts": r["ts"]}
+                 "question": r["question"], "answer": r["answer"], "ts": r["ts"],
+                 "include": bool(item.get("include", True))}
                 for r in item.get("rounds", [])]
     items[pos:pos + 1] = restored
     save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
@@ -1191,6 +1253,20 @@ def update_session(sid, data):
     item["question"], item["answer"] = _merged_pair(item)
     save_json(SESSION_FILE, items)
     return True
+
+
+def set_session_include(ids, include):
+    """逐条设置会话历史「是否带入 context」；返回实际改动的条数。"""
+    items = load_session()
+    wanted = set(str(x) for x in (ids or []))
+    n = 0
+    for it in items:
+        if it["id"] in wanted:
+            it["include"] = bool(include)
+            n += 1
+    if n:
+        save_json(SESSION_FILE, items)
+    return n
 
 
 def delete_session_round(sid):
@@ -1225,10 +1301,15 @@ def assemble(memories, question, config, history=None):
             sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")),
                                                 m.get("title", ""), body(m, forced)))
         system_content = "\n\n".join([p for p in sys_parts if p.strip()])
-        group_order = ["knowledge", "history", "note"]
+        # 按 LAYER_LABELS 全量顺序遍历，未知 layer 归到 note：
+        # 否则「已纳入」列表和计数 +1，内容却根本没进 prompt。
+        def effective_layer(x):
+            lay = x.get("layer")
+            return lay if lay in LAYER_LABELS else "note"
+
         ctx_parts = []
-        for layer in group_order:
-            items = [m for m in rest if m.get("layer") == layer]
+        for layer in LAYER_LABELS:
+            items = [m for m in rest if effective_layer(m) == layer]
             if items:
                 block = "【%s】\n" % LAYER_LABELS[layer]
                 block += "\n".join("- %s：%s" % (m.get("title", "未命名"), body(m, forced)) for m in items)
@@ -1528,7 +1609,8 @@ def agent_loop(messages, config, max_rounds=6, on_step=None, on_delta=None):
 
 def save_qa_memory(question, answer):
     """把一轮成功问答写回记忆池：全文保留、本地提要、暂时记忆、默认不纳入。
-    同一问题重复提问时合并答案到原条目，返回写入结果。"""
+    同一问题重复提问时只把新答案合并进原条目的 content / summary，
+    include、lifetime、archived 等用户选择一律保留，时间戳写到 updated。"""
     mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
     qkey = re.sub(r"\s+", "", str(question or "")).lower()
     dup = None
@@ -1544,11 +1626,9 @@ def save_qa_memory(question, answer):
         clean, hits = sanitize_text(merged_text, _cfg_secrets())
         target["content"] = clean
         target["summary"] = extract_summary(question, answer)
-        target["use_summary"] = True
-        target["created"] = datetime.now().isoformat(timespec="seconds")
-        target["archived"] = False
-        target["include"] = False
-        target["lifetime"] = "temporary"
+        # 只更新内容与提要。include / lifetime / archived / use_summary / pin / tags
+        # 都是用户的选择，重复提问不得覆盖；时间戳写 updated，保留 created。
+        target["updated"] = datetime.now().isoformat(timespec="seconds")
         normalize_memory(target)
         refresh_tokens([target])
         save_json(MEM_FILE, raw)
@@ -1612,7 +1692,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/config":
-            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
+            cfg, providers = normalize_providers(load_config())
             key = cfg.get("api_key", "")
             masked = (key[:6] + "••••" + key[-4:]) if len(key) > 10 else ("已填写" if key else "")
             tool_list = []
@@ -1627,10 +1707,10 @@ class Handler(BaseHTTPRequestHandler):
                              "active_provider_id": cfg.get("active_provider_id"),
                              **model_list(cfg)})
         elif path == "/api/models":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             self._send(200, {"ok": True, **model_list(cfg)})
         elif path == "/api/session":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             self._send(200, {"ok": True, **session_state(cfg)})
         elif path == "/api/memories":
             from urllib.parse import parse_qs
@@ -1657,7 +1737,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         data = self._body()
         if path == "/api/config":
-            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
+            cfg, providers = normalize_providers(load_config())
             for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt",
                       "session_enabled", "session_rounds"):
                 if k in data:
@@ -1678,12 +1758,12 @@ class Handler(BaseHTTPRequestHandler):
                         seen.add(s)
                         clean.append(s)
                 cfg["custom_models"] = clean
-            save_json(CONFIG_FILE, cfg)
+            save_config(cfg)
             self._send(200, {"ok": True, "config": public_config(cfg, providers),
                              "presets": PROVIDER_PRESETS, "active_provider_id": cfg.get("active_provider_id"),
                              **model_list(cfg)})
         elif path == "/api/providers":
-            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
+            cfg, providers = normalize_providers(load_config())
             action = str(data.get("action") or "")
             pid = str(data.get("id") or "")
             if action == "add":
@@ -1705,7 +1785,7 @@ class Handler(BaseHTTPRequestHandler):
                 if data.get("activate"):
                     cfg, _p = apply_provider(cfg, new["id"], providers)
                 else:
-                    save_json(CONFIG_FILE, cfg)
+                    save_config(cfg)
                 self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
                                  "active_provider_id": cfg.get("active_provider_id"),
                                  **model_list(cfg, refresh=bool(data.get("activate")))})
@@ -1722,7 +1802,7 @@ class Handler(BaseHTTPRequestHandler):
                 if active_provider(cfg, providers).get("id") == pid:
                     apply_provider(cfg, pid, providers)
                 else:
-                    save_json(CONFIG_FILE, cfg)
+                    save_config(cfg)
                 self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
                                  "active_provider_id": cfg.get("active_provider_id"),
                                  **model_list(cfg)})
@@ -1736,7 +1816,7 @@ class Handler(BaseHTTPRequestHandler):
                 if was_active:
                     cfg, _p = apply_provider(cfg, providers[0]["id"], providers)
                 else:
-                    save_json(CONFIG_FILE, cfg)
+                    save_config(cfg)
                 self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
                                  "active_provider_id": cfg.get("active_provider_id"),
                                  **model_list(cfg, refresh=was_active)})
@@ -1757,7 +1837,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, {"ok": False, "error": "未知服务商操作"})
         elif path == "/api/models":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             self._send(200, {"ok": True, **model_list(cfg, refresh=True)})
         elif path == "/api/memories":
             item, hits = append_memory(data, default_lifetime="permanent")
@@ -1790,13 +1870,17 @@ class Handler(BaseHTTPRequestHandler):
             if action == "archive":
                 for m in mems:
                     if m["id"] in ids and not m.get("archived"):
+                        # 暂存归档前的勾选，恢复时原样还回，不静默抹掉用户选择
+                        m["include_before_archive"] = bool(m.get("include"))
                         m["archived"] = True
-                        m["include"] = False   # 归档同时退出上下文
+                        m["include"] = False
                         removed += 1
             elif action == "unarchive":
                 for m in mems:
                     if m["id"] in ids and m.get("archived"):
                         m["archived"] = False
+                        if "include_before_archive" in m:
+                            m["include"] = bool(m.pop("include_before_archive"))
                         removed += 1
             elif action == "delete":
                 before = len(mems)
@@ -1808,18 +1892,21 @@ class Handler(BaseHTTPRequestHandler):
             save_json(MEM_FILE, mems)
             self._send(200, {"ok": True, "action": action, "affected": removed, "stats": pool_stats(mems)})
         elif path == "/api/preview":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             question = data.get("question", "")
             messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
             self._send(200, {"ok": True, "messages": messages, "stats": stats, "over_budget": over,
                              "warning": budget_warning(stats, over)})
         elif path == "/api/chat":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             question = data.get("question", "")
             messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
-            use_tools = data.get("use_tools", True)
+            # 预览只展示「组装时」那份 messages。工具循环追加的 tool / tool_calls
+            # 消息属于执行过程（只走 trace），不回灌预览，否则角色错标、字数与统计对不上。
+            preview_messages = [dict(m) for m in messages]
+            use_tools = as_bool(data.get("use_tools", True))
             if use_tools:
                 result = agent_loop(messages, cfg)
                 result["tools_enabled"] = True
@@ -1828,10 +1915,12 @@ class Handler(BaseHTTPRequestHandler):
                 result.setdefault("trace", [])
                 result.setdefault("rounds", 1)
                 result["tools_enabled"] = False
-                result["messages"] = messages
+            result["messages"] = preview_messages
             result["stats"] = stats
             result["over_budget"] = over
             result["warning"] = budget_warning(stats, over)
+            if use_tools:
+                result["warning"] += "；工具调用过程中追加的内容不计入上述预算"
             # 每轮成功问答自动写回记忆池，默认「暂时」且默认不纳入上下文。
             # 只有回答成功且有内容时才写；失败不产生记忆垃圾。
             if result.get("ok") and str(result.get("content") or "").strip():
@@ -1841,14 +1930,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, result)
         elif path == "/api/chat/stream":
             # SSE 流式回答：meta → step/delta* → done/error
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             question = str(data.get("question", "") or "")
-            use_tools = bool(data.get("use_tools", True))
+            use_tools = as_bool(data.get("use_tools", True))
             messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
             self._sse_start()
+            warn = budget_warning(stats, over)
+            if use_tools:
+                warn += "；工具调用过程中追加的内容不计入上述预算"
             self._sse("meta", {"ok": True, "stats": stats, "over_budget": over,
-                               "warning": budget_warning(stats, over), "tools_enabled": use_tools})
+                               "warning": warn, "tools_enabled": use_tools})
 
             def on_step(step):
                 self._sse("step", step)
@@ -1873,7 +1965,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse("error", {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e))})
             return
         elif path == "/api/export":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             include_key = bool(data.get("include_key", False))
             out_cfg = dict(cfg)
@@ -1911,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
                 ids = {m["id"] for m in incoming}
                 merged = [m for m in current if m["id"] not in ids] + incoming
             save_json(MEM_FILE, merged)
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             pcfg = payload.get("config") or {}
             if isinstance(pcfg, dict):
                 for k in ("base_url", "model", "temperature", "budget", "system_prompt",
@@ -1934,7 +2026,7 @@ class Handler(BaseHTTPRequestHandler):
                         cfg["active_provider_id"] = pcfg["active_provider_id"]
                 if pcfg.get("api_key"):
                     cfg["api_key"] = pcfg["api_key"]
-            save_json(CONFIG_FILE, cfg)
+            save_config(cfg)
             if isinstance(payload.get("session"), list):
                 save_json(SESSION_FILE, payload["session"][-SESSION_MAX_KEEP:])
             self._send(200, {"ok": True, "mode": mode, "imported": len(incoming),
@@ -1947,7 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
             if not item:
                 self._send(200, {"ok": False, "error": "找不到这个话题块"})
             elif data.get("mode") == "ai":
-                cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+                cfg = load_config()
                 text, err, usage = ai_integrate_summary(session_full_text(item), cfg)
                 if err:
                     self._send(200, {"ok": False, "error": err})
@@ -1957,8 +2049,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 s = local_group_summary(item.get("rounds") or [])
                 self._send(200, {"ok": True, "mode": "local", "summary": s, "chars": len(s)})
+        elif path == "/api/session/include":
+            # 逐条勾选会话历史是否进入 context（与「合并选择」是两套独立选择）
+            n = set_session_include(data.get("ids"), as_bool(data.get("include", True)))
+            self._send(200, {"ok": True, "affected": n, **session_state(load_config())})
         elif path == "/api/session/merge":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             use_summary = bool(data.get("use_summary", True))
             want_ai = bool(data.get("ai_summary"))
             block, err = merge_session(data.get("ids"), data.get("topic"), use_summary=use_summary or want_ai)
@@ -1979,17 +2075,17 @@ class Handler(BaseHTTPRequestHandler):
                                            "ai_error": ai_err, "usage": ai_usage},
                                  **session_state(cfg)})
         elif path == "/api/session/unmerge":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             ok = unmerge_session(data.get("id"))
             self._send(200, {"ok": ok, **session_state(cfg)})
         elif path == "/api/session/update":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             ok = update_session(data.get("id"), data)
             self._send(200, {"ok": ok, **session_state(cfg)})
         elif path == "/api/session":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             if "enabled" in data:
-                cfg["session_enabled"] = bool(data["enabled"])
+                cfg["session_enabled"] = as_bool(data["enabled"])
             if "rounds" in data:
                 try:
                     cfg["session_rounds"] = max(0, min(10, int(data["rounds"])))
@@ -1997,7 +2093,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             if data.get("clear"):
                 save_json(SESSION_FILE, [])
-            save_json(CONFIG_FILE, cfg)
+            save_config(cfg)
             self._send(200, {"ok": True, **session_state(cfg)})
         elif path == "/api/commit":
             # 兼容旧调用：把一轮问答写回记忆池（默认暂时）
@@ -2028,7 +2124,7 @@ class Handler(BaseHTTPRequestHandler):
             if not m:
                 self._send(404, {"ok": False, "error": "找不到这条记忆"})
                 return
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg = load_config()
             raw = str(m.get("content") or "")[:AI_SUMMARY_INPUT_MAX]
             cut = len(str(m.get("content") or "")) > AI_SUMMARY_INPUT_MAX
             resp = call_model([
@@ -2062,8 +2158,19 @@ class Handler(BaseHTTPRequestHandler):
             for m in mems:
                 if m["id"] == mid:
                     for k in ("title", "layer", "include", "pin", "archived"):
-                        if k in data:
-                            m[k] = bool(data[k]) if k in ("include", "pin", "archived") else data[k]
+                        if k not in data:
+                            continue
+                        if k == "archived":
+                            want = as_bool(data[k])
+                            if want and not m.get("archived"):
+                                m["include_before_archive"] = bool(m.get("include"))
+                                m["include"] = False
+                            elif not want and m.get("archived"):
+                                if "include_before_archive" in m:
+                                    m["include"] = bool(m.pop("include_before_archive"))
+                            m["archived"] = want
+                        else:
+                            m[k] = as_bool(data[k]) if k in ("include", "pin") else data[k]
                     if "content" in data:
                         clean, hits = sanitize_text(data["content"], _cfg_secrets())
                         m["content"] = clean
@@ -2074,7 +2181,7 @@ class Handler(BaseHTTPRequestHandler):
                             if h not in hits:
                                 hits.append(h)
                     if "use_summary" in data:
-                        m["use_summary"] = bool(data["use_summary"])
+                        m["use_summary"] = as_bool(data["use_summary"])
                     if "tags" in data:
                         m["tags"] = sanitize_tags(data["tags"])
                     if "lifetime" in data and data["lifetime"] in ("permanent", "temporary"):
@@ -2097,7 +2204,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/session/"):
             sid = path.rsplit("/", 1)[-1]
             self._send(200, {"ok": delete_session_round(sid),
-                             **session_state(load_json(CONFIG_FILE, DEFAULT_CONFIG))})
+                             **session_state(load_config())})
         elif path.startswith("/api/memories/"):
             mid = path.rsplit("/", 1)[-1]
             mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
@@ -2110,7 +2217,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     PORT = 8765
-    load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    load_config()
     load_json(MEM_FILE, DEFAULT_MEMORIES)
     print("=" * 50)
     print("用户可控上下文 Agent 原型已启动")
