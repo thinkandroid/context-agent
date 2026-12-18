@@ -166,6 +166,18 @@
   .sess-item .q{color:var(--brand);margin-bottom:4px}
   .sess-item .a{color:var(--ink);white-space:pre-wrap;word-break:break-word;max-height:120px;overflow:auto}
   .sess-item .ts{font-size:11px;color:var(--muted);margin-top:5px}
+  .sess-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
+  .sess-pick{display:flex;align-items:flex-start;gap:8px}
+  .sess-pick>input{margin-top:3px;accent-color:var(--brand);flex:none}
+  .sess-pick>div{flex:1;min-width:0}
+  .sess-tag{display:inline-block;font-size:10px;padding:2px 6px;border-radius:5px;background:#eef0ff;color:var(--brand);margin-right:6px}
+  .sess-tag.active{background:#e7f7ee;color:#15803d}
+  .sess-tag.merged{background:#fdf1e3;color:#b45309}
+  .sess-ops{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:7px;padding-top:6px;border-top:1px dashed var(--line);font-size:11px;color:var(--muted)}
+  .sess-ops button{border:none;background:none;color:var(--brand);cursor:pointer;font-size:11px;padding:0}
+  .sess-ops button.del{color:var(--danger)}
+  .sess-ops label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+  .sess-ops input{accent-color:var(--brand)}
   /* modal */
   .mask{position:fixed;inset:0;background:rgba(20,24,40,.35);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
   .mask.show{display:flex}
@@ -371,18 +383,44 @@
     </div>
   </div>
 </div>
-<!-- 会话历史弹窗 -->
+<!-- 会话历史弹窗（可勾选相关轮，合并成一个话题块） -->
 <div class="mask" id="sessionMask">
-  <div class="modal">
-    <h3>多轮会话历史</h3>
+  <div class="modal" style="width:min(680px,100%)">
+    <h3>多轮会话历史 · 话题合并</h3>
     <div class="body">
       <div class="keyline" id="sessionTip"></div>
-      <div id="sessionList" style="max-height:50vh;overflow:auto"></div>
+      <div class="sess-bar">
+        <button class="btn ghost sm" onclick="selectRelated()">选中相关轮</button>
+        <button class="btn ghost sm" onclick="selectAllSession()">全选</button>
+        <button class="btn ghost sm" onclick="clearSessionSel()">清空选择</button>
+        <span class="spacer" style="flex:1"></span>
+        <span id="selCount" style="font-size:12px;color:var(--muted)">已选 0 条</span>
+      </div>
+      <div id="sessionList" style="max-height:46vh;overflow:auto"></div>
     </div>
     <div class="foot">
       <button class="btn danger" onclick="clearSession()">清空历史</button>
-      <span class="spacer"></span>
+      <span class="spacer" style="flex:1"></span>
+      <button class="btn primary" onclick="askMerge()">合并选中</button>
       <button class="btn" onclick="document.getElementById('sessionMask').classList.remove('show')">关闭</button>
+    </div>
+  </div>
+</div>
+<!-- 话题块编辑弹窗 -->
+<div class="mask" id="topicMask">
+  <div class="modal">
+    <h3>编辑话题块</h3>
+    <div class="body setf">
+      <label>话题名（决定 context 里这一块的标题）</label>
+      <input type="text" id="tTopic">
+      <label>内容提要（可自己改写；勾选用提要时只把这段送进 context）</label>
+      <textarea id="tSummary" rows="7"></textarea>
+      <label class="chkline"><input type="checkbox" id="tUseSummary"> 用提要进入上下文（不勾则用全部轮次全文）</label>
+      <div class="keyline" id="tInfo" style="margin-top:12px"></div>
+    </div>
+    <div class="foot">
+      <button class="btn" onclick="document.getElementById('topicMask').classList.remove('show')">取消</button>
+      <button class="btn primary" onclick="saveTopic()">保存</button>
     </div>
   </div>
 </div>
@@ -705,8 +743,25 @@ async function doConfirm(){
     await api('/api/memories/'+p.id,{method:'DELETE'});
   } else if(p.kind==='session_clear'){
     await api('/api/session',{method:'DELETE'});
-    await loadSession(); refreshPreview();
+    SESSION_SEL.clear();
+    await sessRefresh();
     document.getElementById('sessionMask').classList.remove('show');
+    return;
+  } else if(p.kind==='session_merge'){
+    const t = document.getElementById('mergeTopic');
+    const d = await api('/api/session/merge', jopts('POST',{ids:p.ids,topic:t?t.value:''}));
+    if(!d.ok){ showErr(d.error||'合并失败'); return; }
+    SESSION_SEL.clear();
+    await sessRefresh();
+    sessNote('已把 '+d.block.merged_count+' 轮合并为话题「'+d.block.topic+'」，现在只占 1 轮历史；可在卡片切换提要 / 全文或拆开还原。');
+    return;
+  } else if(p.kind==='session_unmerge' || p.kind==='session_del'){
+    const d = p.kind==='session_unmerge'
+      ? await api('/api/session/unmerge', jopts('POST',{id:p.id}))
+      : await api('/api/session/'+p.id, {method:'DELETE'});
+    if(!d.ok){ showErr(d.error||'操作失败'); return; }
+    SESSION_SEL.delete(p.id);
+    await sessRefresh();
     return;
   } else if(p.kind==='export'){
     await doExport(!!(document.getElementById('expKey')||{}).checked);
@@ -1046,7 +1101,7 @@ async function saveSettings(){
 }
 
 /* ---- 多轮会话历史（显式开关，默认关闭） ---- */
-let SESSION = null;
+let SESSION = null, SESSION_SEL = new Set(), TOPIC_ID = null;
 async function loadSession(){
   const d = await api('/api/session');
   SESSION = d;
@@ -1055,7 +1110,7 @@ async function loadSession(){
   if(sel) sel.value = String(d.rounds);
   const info = document.getElementById('sessionInfo');
   if(info) info.textContent = d.enabled
-    ? '已开启 · 带入 '+d.items.length+' 轮（已记录 '+d.total+' 轮）'
+    ? '已开启 · 带入 '+d.items.length+' 轮（已记录 '+d.total+' 轮'+(d.merged_count?'，含 '+d.merged_count+' 个话题块':'')+'）'
     : '默认关闭，不占 context';
 }
 async function toggleSession(v){
@@ -1066,18 +1121,122 @@ async function setSessionRounds(v){
   await api('/api/session', jopts('POST',{rounds:Number(v)}));
   await loadSession(); refreshPreview();
 }
-function openSession(){
-  const d = SESSION || {enabled:false,rounds:3,items:[],total:0};
+async function sessRefresh(){ await loadSession(); renderSessionList(); refreshPreview(); }
+function sessActive(id){ return (SESSION && SESSION.items || []).some(x=>x.id===id); }
+function sessNote(msg){
+  const n = document.getElementById('saveNote');
+  if(n){ n.style.display='block'; n.textContent = msg; }
+}
+function renderSessionList(){
+  const d = SESSION || {enabled:false,rounds:3,items:[],all:[],total:0};
+  const all = d.all || d.items || [];
   document.getElementById('sessionTip').textContent = d.enabled
-    ? '已开启：最近 '+d.items.length+' 轮作为 user/assistant 消息进入 context，可在右侧预览逐条查看。'
+    ? '已开启：最近 '+d.items.length+' 条（合并块只占 1 条，但含多轮内容）作为 user/assistant 消息进入 context，可在右侧预览逐条查看。勾选相关轮点「合并选中」即可压成 1 个话题块。'
     : '当前关闭：历史问答仍然记录，但不会带入 context。打开提问区的开关即可启用。';
-  document.getElementById('sessionList').innerHTML = d.items.length
-    ? d.items.slice().reverse().map(h=>
-        '<div class="sess-item"><div class="q">问：'+esc(h.question||'')+'</div>'+
-        '<div class="a">答：'+esc(h.answer||'')+'</div>'+
-        '<div class="ts">'+esc(h.ts||'')+'</div></div>').join('')
+  document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
+  document.getElementById('sessionList').innerHTML = all.length
+    ? all.slice().reverse().map(h=>{
+        const merged = h.type==='merged';
+        const rounds = merged ? (h.rounds||[]) : [];
+        const qs = merged ? rounds.map((r,i)=>(i+1)+'. '+esc(r.question||'')).join('<br>') : esc(h.question||'');
+        const body = merged
+          ? (h.use_summary ? esc(h.summary||'（还没有提要）') : '全文模式：'+rounds.length+' 轮问答，合并为 1 对消息进入 context')
+          : esc(h.answer||'');
+        return '<div class="sess-item sess-pick">'+
+          '<input type="checkbox" '+(SESSION_SEL.has(h.id)?'checked':'')+' onchange="toggleSessPick(\''+h.id+'\',this.checked)">'+
+          '<div><div class="q" style="display:flex;align-items:center;gap:2px;flex-wrap:wrap">'+
+            '<span class="sess-tag '+(merged?'merged':'')+'">'+(merged?'合并 · '+rounds.length+' 轮':'单轮')+'</span>'+
+            (sessActive(h.id)?'<span class="sess-tag active">当前带入</span>':'')+
+            '<b>'+(merged?'话题：'+esc(h.topic||''):'问：'+esc(h.question||''))+'</b></div>'+
+            (merged?'<div class="a" style="color:var(--muted);margin-top:4px">'+qs+'</div>':'')+
+            '<div class="a">'+body+'</div>'+
+            '<div class="ts">'+esc(h.ts||'')+'</div>'+
+            '<div class="sess-ops">'+
+              (merged
+                ? '<button onclick="openTopic(\''+h.id+'\')">编辑话题 / 提要</button>'+
+                  '<label><input type="checkbox" '+(h.use_summary?'checked':'')+' onchange="toggleTopicSummary(\''+h.id+'\',this.checked)">用提要入上下文</label>'+
+                  '<button onclick="askUnmerge(\''+h.id+'\')">拆开还原</button>'
+                : '')+
+              '<button class="del" onclick="askDelRound(\''+h.id+'\')">删除</button>'+
+            '</div></div></div>';
+      }).join('')
     : '<div class="rec-empty">暂无会话记录。</div>';
-  document.getElementById('sessionMask').classList.add('show');
+}
+async function openSession(){ await loadSession(); renderSessionList(); document.getElementById('sessionMask').classList.add('show'); }
+function toggleSessPick(id,v){
+  if(v) SESSION_SEL.add(id); else SESSION_SEL.delete(id);
+  document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
+}
+function selectAllSession(){ (SESSION.all||[]).forEach(x=>SESSION_SEL.add(x.id)); renderSessionList(); }
+function clearSessionSel(){ SESSION_SEL.clear(); renderSessionList(); }
+function sessTokens(s){
+  const t = (s||'').toLowerCase(), out = new Set(t.match(/[a-z0-9]{2,}/g)||[]);
+  (t.match(/[\u4e00-\u9fff]+/g)||[]).forEach(seg=>{
+    if(seg.length===1) out.add(seg);
+    else for(let i=0;i<seg.length-1;i++) out.add(seg.slice(i,i+2));
+  });
+  return out;
+}
+function selectRelated(){
+  const all = SESSION && SESSION.all || [];
+  if(!all.length) return;
+  const base = all[all.length-1];
+  const baseTxt = base.type==='merged'
+    ? (base.topic+' '+(base.rounds||[]).map(r=>r.question).join(' ')) : base.question;
+  const bq = sessTokens(baseTxt);
+  if(!bq.size){ showErr('最近一轮没有可比对的问题文本'); return; }
+  SESSION_SEL.clear();
+  all.forEach(x=>{
+    const txt = x.type==='merged' ? (x.topic+' '+(x.rounds||[]).map(r=>r.question).join(' ')) : x.question;
+    let hit=0; sessTokens(txt).forEach(v=>{ if(bq.has(v)) hit++; });
+    if(hit/bq.size >= 0.05) SESSION_SEL.add(x.id);
+  });
+  if(!SESSION_SEL.size) SESSION_SEL.add(base.id);
+  renderSessionList();
+}
+function askMerge(){
+  if(SESSION_SEL.size<2){ showErr('请至少勾选 2 轮再合并（可先点「选中相关轮」）'); return; }
+  const first = (SESSION.all||[]).filter(x=>SESSION_SEL.has(x.id))[0] || {};
+  const guess = first.topic || (first.question||'').replace(/^【话题·[^-]*】/,'').replace(/^问：/,'').slice(0,16) || '未命名话题';
+  openConfirm('合并为一个话题','', '确认合并', {kind:'session_merge', ids:[...SESSION_SEL]},
+    '<div class="setf" style="font-size:12px;color:var(--ink)">'+
+    '<div style="margin-bottom:8px">选中的 '+SESSION_SEL.size+' 条会合成 1 个话题块，原文全部保留在块内，随时可「拆开还原」。</div>'+
+    '<label>话题名</label><input type="text" id="mergeTopic" value="'+esc(guess)+'">'+
+    '<label class="chkline" style="color:var(--muted)!important">合并后默认用全文进入 context；可在卡片上切换为提要。</label></div>');
+}
+function askUnmerge(id){
+  openConfirm('拆开话题块','把这个话题块还原成原来的独立轮次（内容不丢失）。','确认拆开',{kind:'session_unmerge',id});
+}
+function askDelRound(id){
+  openConfirm('删除这一条','将删除这条会话记录（不影响记忆池里的条目）。','确认删除',{kind:'session_del',id});
+}
+async function toggleTopicSummary(id,v){
+  const d = await api('/api/session/update', jopts('POST',{id,use_summary:v}));
+  if(!d.ok){ showErr(d.error||'切换失败'); await sessRefresh(); return; }
+  await sessRefresh();
+  sessNote('话题块已切换为「'+(v?'提要':'全文')+'」进入 context');
+}
+function openTopic(id){
+  const h = (SESSION.all||[]).find(x=>x.id===id);
+  if(!h) return;
+  TOPIC_ID = id;
+  document.getElementById('tTopic').value = h.topic||'';
+  document.getElementById('tSummary').value = h.summary||'';
+  document.getElementById('tUseSummary').checked = !!h.use_summary;
+  document.getElementById('tInfo').textContent = '含 '+(h.rounds||[]).length+' 轮问答；全文永不截断，提要只影响进入 context 的那一份。';
+  document.getElementById('topicMask').classList.add('show');
+}
+async function saveTopic(){
+  const d = await api('/api/session/update', jopts('POST',{
+    id:TOPIC_ID,
+    topic:document.getElementById('tTopic').value,
+    summary:document.getElementById('tSummary').value,
+    use_summary:document.getElementById('tUseSummary').checked
+  }));
+  if(!d.ok){ showErr(d.error||'保存失败'); return; }
+  document.getElementById('topicMask').classList.remove('show');
+  await sessRefresh();
+  sessNote('话题块已更新，右侧预览已同步');
 }
 function clearSession(){
   openConfirm('清空会话历史','将清空全部会话历史记录（不影响记忆池里的条目）。','确认清空',{kind:'session_clear'});

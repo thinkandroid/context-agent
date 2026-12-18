@@ -736,28 +736,118 @@ def refresh_tokens(memories):
     return memories
 
 
+# ---------- 多轮会话：话题块（把相关几轮合并为一个） ----------
+SESSION_MERGE_MAX = 10             # 一次最多合并多少轮
+SUMMARY_GROUP_MAX = 600            # 话题块提要长度上限（全文永不截断，只是提要可截）
+
+
+def _merged_rounds(item):
+    """把一个条目展开成最原始的轮次列表（普通轮=1 轮，合并块=N 轮）。"""
+    if item.get("type") == "merged":
+        return [{"question": str(r.get("question") or ""),
+                 "answer": str(r.get("answer") or ""),
+                 "ts": str(r.get("ts") or "")}
+                for r in (item.get("rounds") or []) if isinstance(r, dict)]
+    return [{"question": str(item.get("question") or ""),
+             "answer": str(item.get("answer") or ""),
+             "ts": str(item.get("ts") or "")}]
+
+
+def _merged_pair(item):
+    """合并块在 context 里只占一对 user/assistant 消息。
+
+    用提要时：问题=话题说明，回答=提要；
+    用全文时：问题=该话题下的多轮提问，回答=按顺序排列的多轮问答全文。
+    """
+    rounds = item.get("rounds") or []
+    topic = str(item.get("topic") or "未命名话题")
+    n = len(rounds)
+    if item.get("use_summary") and str(item.get("summary") or "").strip():
+        return ("【话题·%s】已合并同一话题下 %d 轮对话，以下是内容提要" % (topic, n),
+                str(item["summary"]))
+    q_lines = "\n".join("%d. %s" % (i + 1, r.get("question", "")) for i, r in enumerate(rounds))
+    a_parts = ["【第 %d 轮】问：%s\n答：%s" % (i + 1, r.get("question", ""), r.get("answer", ""))
+               for i, r in enumerate(rounds)]
+    return ("【话题·%s】以下是同一话题下连续 %d 轮提问，请结合下方完整回答一并参考：\n%s"
+            % (topic, n, q_lines), "\n\n".join(a_parts))
+
+
+def normalize_session(items):
+    """兼容旧数据：补 id、修正合并块字段。返回 (items, changed)。"""
+    out, changed, seen = [], False, set()
+    for it in items:
+        if not isinstance(it, dict):
+            changed = True
+            continue
+        n = dict(it)
+        sid = str(n.get("id") or "")
+        if not sid or sid in seen:
+            sid = uuid.uuid4().hex[:12]
+            changed = True
+        seen.add(sid)
+        n["id"] = sid
+        if n.get("type") == "merged":
+            if not isinstance(n.get("rounds"), list):
+                n["rounds"] = []
+                changed = True
+            n["rounds"] = [r for r in n["rounds"] if isinstance(r, dict)]
+            n["merged_count"] = len(n["rounds"])
+            n["topic"] = str(n.get("topic") or "未命名话题")
+            n["summary"] = str(n.get("summary") or "")
+            n["use_summary"] = bool(n.get("use_summary"))
+            n["question"], n["answer"] = _merged_pair(n)
+        else:
+            n["type"] = "round"
+            n.setdefault("question", "")
+            n.setdefault("answer", "")
+            n.setdefault("ts", "")
+        out.append(n)
+    return out, changed
+
+
+def load_session():
+    """读取会话历史并做一次性结构迁移。"""
+    items = load_json(SESSION_FILE, [])
+    if not isinstance(items, list):
+        items = []
+    items, changed = normalize_session(items)
+    if changed:
+        save_json(SESSION_FILE, items)
+    return items
+
+
 def session_state(config):
-    """返回多轮会话历史状态；历史条目按配置轮数截断。"""
+    """返回多轮会话历史状态；items 按配置轮数截断，all 为全量条目供界面管理。"""
     cfg_rounds = config.get("session_rounds", 3)
     try:
         rounds = max(0, min(10, int(cfg_rounds)))
     except (ValueError, TypeError):
         rounds = 3
-    items = load_json(SESSION_FILE, [])
-    if not isinstance(items, list):
-        items = []
+    items = load_session()
+    active = items[-rounds:] if rounds else []
     return {
         "enabled": bool(config.get("session_enabled", False)),
         "rounds": rounds,
-        "items": items[-rounds:] if rounds else [],
-        "total": len(items)
+        "items": active,
+        "all": items,
+        "total": len(items),
+        "merged_count": sum(1 for x in items if x.get("type") == "merged")
     }
 
 
 def session_history(config):
-    """实际要带入 messages 的历史轮次；开关关闭时为空。"""
+    """实际要带入 messages 的历史轮次；开关关闭时为空。合并块按当前提要/全文设置展开。"""
     st = session_state(config)
-    return st["items"] if st["enabled"] else []
+    if not st["enabled"]:
+        return []
+    out = []
+    for h in st["items"]:
+        if h.get("type") == "merged":
+            q, a = _merged_pair(h)
+            out.append({"question": q, "answer": a, "type": "merged", "topic": h.get("topic")})
+        else:
+            out.append({"question": h.get("question", ""), "answer": h.get("answer", ""), "type": "round"})
+    return out
 
 
 def budget_warning(stats, over):
@@ -768,7 +858,8 @@ def budget_warning(stats, over):
         saved = sum(int(x.get("saved_tokens") or 0) for x in dg)
         parts.append("已自动把 %d 条全文临时降级为提要，省下约 %d tok（未改变你的勾选）" % (len(dg), saved))
     if stats.get("history_rounds"):
-        parts.append("带入 %d 轮会话历史（约 %d tok）" % (stats["history_rounds"], stats.get("history_tokens", 0)))
+        extra = ("，其中 %d 个话题块" % stats["history_groups"]) if stats.get("history_groups") else ""
+        parts.append("带入 %d 轮会话历史（约 %d tok%s）" % (stats["history_rounds"], stats.get("history_tokens", 0), extra))
     if over:
         parts.append("仍超出 token 预算，建议取消勾选一些条目")
     return "；".join(parts)
@@ -776,13 +867,95 @@ def budget_warning(stats, over):
 
 def record_session(question, answer):
     """记录一轮成功问答，超出上限时淘汰最旧的。"""
-    items = load_json(SESSION_FILE, [])
-    if not isinstance(items, list):
-        items = []
-    items.append({"question": str(question or ""), "answer": str(answer or ""),
+    items = load_session()
+    items.append({"id": uuid.uuid4().hex[:12], "type": "round",
+                  "question": str(question or ""), "answer": str(answer or ""),
                   "ts": datetime.now().isoformat(timespec="seconds")})
     save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
     return len(items[-SESSION_MAX_KEEP:])
+
+
+def merge_session(ids, topic=None):
+    """把选中的若干轮合并成一个话题块；已有话题块参与合并时自动展开。"""
+    wanted = set(str(x) for x in (ids or []))
+    items = load_session()
+    idxs = [i for i, it in enumerate(items) if it["id"] in wanted]
+    if len(idxs) < 2:
+        return None, "请至少勾选 2 轮再合并"
+    if len(idxs) > SESSION_MERGE_MAX:
+        return None, "一次最多合并 %d 轮" % SESSION_MERGE_MAX
+    rounds = []
+    for i in idxs:
+        rounds.extend(_merged_rounds(items[i]))
+    name = str(topic or "").strip()[:40] or _short_title(rounds[0]["question"], 16) or "未命名话题"
+    parts = ["【%d】%s" % (k + 1, extract_summary(r["question"], r["answer"], 160))
+             for k, r in enumerate(rounds)]
+    summary = "\n".join(parts)
+    if len(summary) > SUMMARY_GROUP_MAX:
+        summary = summary[:SUMMARY_GROUP_MAX - 1] + "…"
+    block = {
+        "id": uuid.uuid4().hex[:12],
+        "type": "merged",
+        "topic": name,
+        "summary": summary,
+        "use_summary": False,
+        "rounds": rounds,
+        "merged_count": len(rounds),
+        "ts": max((r["ts"] for r in rounds if r["ts"]), default=datetime.now().isoformat(timespec="seconds"))
+    }
+    block["question"], block["answer"] = _merged_pair(block)
+    pos = idxs[-1]
+    kept = [it for i, it in enumerate(items) if i not in set(idxs)]
+    # 位置按被删条目数量前移，保持大致时间顺序（合并块落在原组末尾处）
+    pos -= sum(1 for i in idxs if i < pos)
+    kept.insert(pos, block)
+    save_json(SESSION_FILE, kept[-SESSION_MAX_KEEP:])
+    return block, None
+
+
+def unmerge_session(sid):
+    """把话题块拆回原始轮次。"""
+    items = load_session()
+    pos = next((i for i, it in enumerate(items) if it["id"] == str(sid)), None)
+    if pos is None:
+        return False
+    item = items[pos]
+    if item.get("type") != "merged":
+        return False
+    restored = [{"id": uuid.uuid4().hex[:12], "type": "round",
+                 "question": r["question"], "answer": r["answer"], "ts": r["ts"]}
+                for r in item.get("rounds", [])]
+    items[pos:pos + 1] = restored
+    save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
+    return True
+
+
+def update_session(sid, data):
+    """编辑话题块：话题名、提要、全文/提要切换。"""
+    items = load_session()
+    item = next((it for it in items if it["id"] == str(sid) and it.get("type") == "merged"), None)
+    if item is None:
+        return False
+    if "topic" in data:
+        t = str(data["topic"] or "").strip()[:40]
+        if t:
+            item["topic"] = t
+    if "summary" in data:
+        item["summary"] = str(data["summary"] or "")[:4000]
+    if "use_summary" in data:
+        item["use_summary"] = bool(data["use_summary"])
+    item["question"], item["answer"] = _merged_pair(item)
+    save_json(SESSION_FILE, items)
+    return True
+
+
+def delete_session_round(sid):
+    items = load_session()
+    kept = [it for it in items if it["id"] != str(sid)]
+    if len(kept) == len(items):
+        return False
+    save_json(SESSION_FILE, kept)
+    return True
 
 
 def assemble(memories, question, config, history=None):
@@ -830,6 +1003,7 @@ def assemble(memories, question, config, history=None):
             "question_tokens": estimate_tokens(question),
             "history_tokens": hist_tokens,
             "history_rounds": len(history),
+            "history_groups": sum(1 for h in history if h.get("type") == "merged"),
             "total_tokens": estimate_tokens(full_system) + estimate_tokens(question) + hist_tokens,
             "budget": config.get("budget", 8000),
             "included_count": len(included),
@@ -1360,7 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "app": "context-agent", "version": 1,
                              "exported_at": datetime.now().isoformat(timespec="seconds"),
                              "key_included": include_key, "config": out_cfg,
-                             "memories": mems, "session": load_json(SESSION_FILE, [])})
+                             "memories": mems, "session": load_session()})
         elif path == "/api/import":
             payload = data.get("payload") or {}
             mode = data.get("mode", "merge")
@@ -1401,6 +1575,23 @@ class Handler(BaseHTTPRequestHandler):
                 save_json(SESSION_FILE, payload["session"][-SESSION_MAX_KEEP:])
             self._send(200, {"ok": True, "mode": mode, "imported": len(incoming),
                              "total": len(merged), "stats": pool_stats(merged)})
+        elif path == "/api/session/merge":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            block, err = merge_session(data.get("ids"), data.get("topic"))
+            if err:
+                self._send(200, {"ok": False, "error": err})
+            else:
+                self._send(200, {"ok": True, "block": {"id": block["id"], "topic": block["topic"],
+                                                        "merged_count": block["merged_count"]},
+                                 **session_state(cfg)})
+        elif path == "/api/session/unmerge":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            ok = unmerge_session(data.get("id"))
+            self._send(200, {"ok": ok, **session_state(cfg)})
+        elif path == "/api/session/update":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            ok = update_session(data.get("id"), data)
+            self._send(200, {"ok": ok, **session_state(cfg)})
         elif path == "/api/session":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             if "enabled" in data:
@@ -1509,6 +1700,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session":
             save_json(SESSION_FILE, [])
             self._send(200, {"ok": True, "items": [], "total": 0})
+        elif path.startswith("/api/session/"):
+            sid = path.rsplit("/", 1)[-1]
+            self._send(200, {"ok": delete_session_round(sid),
+                             **session_state(load_json(CONFIG_FILE, DEFAULT_CONFIG))})
         elif path.startswith("/api/memories/"):
             mid = path.rsplit("/", 1)[-1]
             mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
