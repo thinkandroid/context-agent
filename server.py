@@ -370,7 +370,7 @@ def _parse_dt(s):
 
 
 def normalize_memory(m):
-    """给旧记忆补齐 tags / lifetime / created 字段，并计算 expired 标记。"""
+    """给旧记忆补齐 tags / lifetime / summary 等字段，并计算 expired 标记。"""
     m.setdefault("tags", [])
     if not isinstance(m.get("tags"), list):
         m["tags"] = []
@@ -379,6 +379,11 @@ def normalize_memory(m):
         m["lifetime"] = LIFETIME_DEFAULT
     if not m.get("created"):
         m["created"] = datetime.now().isoformat(timespec="seconds")
+    # 旧记忆没有提要字段：保持原来的全文行为
+    m.setdefault("summary", "")
+    if not isinstance(m.get("summary"), str):
+        m["summary"] = ""
+    m["use_summary"] = bool(m.get("use_summary")) and bool(m["summary"])
     # 过期只标记、不删除
     m["expired"] = False
     if m["lifetime"] == "temporary":
@@ -386,6 +391,13 @@ def normalize_memory(m):
         if dt and datetime.now() - dt > timedelta(days=TEMP_TTL_DAYS):
             m["expired"] = True
     return m
+
+
+def memory_body(m):
+    """实际进入上下文的文本：用户选了提要且提要非空时用提要，否则用全文。"""
+    if m.get("use_summary") and m.get("summary"):
+        return m["summary"]
+    return m.get("content") or ""
 
 
 def sanitize_tags(value):
@@ -405,8 +417,9 @@ def sanitize_tags(value):
     return out[:12]
 
 
-# 自动写入问答时的内容上限，避免长回答把记忆池撑爆
-AUTO_MEM_MAX_CHARS = 4000
+# 内容提要以外的原文一律完整保留，不截断
+SUMMARY_MAX_CHARS = 300          # 本地抽取式提要的目标长度
+AI_SUMMARY_INPUT_MAX = 12000     # AI 生成提要时送进模型的原文上限（防止单次请求过大）
 
 
 def _short_title(text, maxlen=24):
@@ -415,9 +428,24 @@ def _short_title(text, maxlen=24):
     return s if len(s) <= maxlen else s[:maxlen] + "…"
 
 
-def _clip_text(text, limit=AUTO_MEM_MAX_CHARS):
-    s = str(text or "")
-    return s if len(s) <= limit else s[:limit] + "\n…（内容过长，已截断）"
+def extract_summary(question, answer, limit=SUMMARY_MAX_CHARS):
+    """本地抽取式提要：优先取标题/列表/引用的要点，否则按句提取。零额外模型调用。"""
+    q = re.sub(r"\s+", " ", str(question or "").strip())
+    if len(q) > 80:
+        q = q[:80] + "…"
+    a = str(answer or "")
+    picks = []
+    for line in a.splitlines():
+        line = line.strip()
+        if re.match(r"^(#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s?)", line):
+            picks.append(re.sub(r"^(#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s?)", "", line).strip())
+    if picks:
+        body = "；".join(p for p in picks if p)
+    else:
+        sents = [s.strip() for s in re.split(r"(?<=[。！？!?；;])\s*|\n+", a) if s.strip()]
+        body = " ".join(sents)
+    text = ("问：" + q + "\n要点：" + body) if body else ("问：" + q)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def append_memory(data, default_lifetime="permanent"):
@@ -426,13 +454,19 @@ def append_memory(data, default_lifetime="permanent"):
     secrets = _cfg_secrets()
     clean_title, _ = sanitize_text(str(data.get("title") or "未命名"), secrets)
     clean, hits = sanitize_text(str(data.get("content") or ""), secrets)
+    clean_summary, summary_hits = sanitize_text(str(data.get("summary") or ""), secrets)
+    for h in summary_hits:
+        if h not in hits:
+            hits.append(h)
     lt = data.get("lifetime", default_lifetime)
     if lt not in ("permanent", "temporary"):
         lt = default_lifetime
     item = {
         "id": uuid.uuid4().hex[:12],
         "title": clean_title or "未命名",
-        "content": clean,
+        "content": clean,               # 全文，永不截断
+        "summary": clean_summary,       # 可编辑提要；为空则退回用全文
+        "use_summary": bool(data.get("use_summary", False)),
         "layer": data.get("layer", "note"),
         "include": bool(data.get("include", True)),
         "pin": bool(data.get("pin", False)),
@@ -450,7 +484,8 @@ def append_memory(data, default_lifetime="permanent"):
 def refresh_tokens(memories):
     for m in memories:
         normalize_memory(m)
-        m["tokens"] = estimate_tokens(m.get("content", ""))
+        m["tokens"] = estimate_tokens(memory_body(m))       # 进入上下文的估算成本
+        m["raw_tokens"] = estimate_tokens(m.get("content", ""))
     return memories
 
 
@@ -463,7 +498,7 @@ def assemble(memories, question, config):
     # 常驻项 + 系统提示词 → system
     sys_parts = [config.get("system_prompt", "")]
     for m in pinned:
-        sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")), m.get("title", ""), m.get("content", "")))
+        sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")), m.get("title", ""), memory_body(m)))
     system_content = "\n\n".join([p for p in sys_parts if p.strip()])
 
     # 其余按层分组
@@ -473,7 +508,7 @@ def assemble(memories, question, config):
         items = [m for m in rest if m.get("layer") == layer]
         if items:
             block = "【%s】\n" % LAYER_LABELS[layer]
-            block += "\n".join("- %s：%s" % (m.get("title", "未命名"), m.get("content", "")) for m in items)
+            block += "\n".join("- %s：%s" % (m.get("title", "未命名"), memory_body(m)) for m in items)
             ctx_parts.append(block)
     context_content = "\n\n".join(ctx_parts)
 
@@ -498,7 +533,8 @@ def assemble(memories, question, config):
         "included_items": [
             {"id": m["id"], "title": m.get("title"), "layer": m.get("layer"),
              "layer_label": LAYER_LABELS.get(m.get("layer"), m.get("layer")),
-             "pin": m.get("pin", False), "tokens": m.get("tokens", 0)}
+             "pin": m.get("pin", False), "tokens": m.get("tokens", 0),
+             "use_summary": bool(m.get("use_summary"))}
             for m in included
         ]
     }
@@ -734,9 +770,12 @@ class Handler(BaseHTTPRequestHandler):
             # 每轮成功问答自动写回记忆池，默认「暂时」且默认不纳入上下文。
             # 只有回答成功且有内容时才写；失败不产生记忆垃圾。
             if result.get("ok") and str(result.get("content") or "").strip():
+                full_text = "问：" + question + "\n答：" + result["content"]
                 item, hits = append_memory({
                     "title": "问答：" + _short_title(question),
-                    "content": _clip_text("问：" + question + "\n答：" + result["content"]),
+                    "content": full_text,                       # 原文完整保存
+                    "summary": extract_summary(question, result["content"]),
+                    "use_summary": True,                        # 默认用提要进上下文，用户可改
                     "layer": "history",
                     "include": False,
                     "pin": False,
@@ -756,6 +795,34 @@ class Handler(BaseHTTPRequestHandler):
                 "lifetime": data.get("lifetime", "temporary")
             }, default_lifetime="temporary")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
+        elif path == "/api/summarize":
+            # 可选：调用模型生成提要（用用户自己的 key，会额外消耗一次请求）
+            mid = str(data.get("id", ""))
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            m = next((x for x in mems if x.get("id") == mid), None)
+            if not m:
+                self._send(404, {"ok": False, "error": "找不到这条记忆"})
+                return
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            raw = str(m.get("content") or "")[:AI_SUMMARY_INPUT_MAX]
+            cut = len(str(m.get("content") or "")) > AI_SUMMARY_INPUT_MAX
+            resp = call_model([
+                {"role": "system", "content": "你是严谨的摘要助手。把用户给的问答压缩成一段内容提要，保留关键结论、数据、行动项；不要添加原文没有的信息；只输出提要正文，不要客套话。"},
+                {"role": "user", "content": raw}
+            ], cfg)
+            if not resp.get("ok"):
+                self._send(200, {"ok": False, "error": resp.get("error", "生成提要失败")})
+                return
+            summary = str(resp.get("content") or "").strip()[:SUMMARY_MAX_CHARS]
+            clean, hits = sanitize_text(summary, _cfg_secrets())
+            m["summary"] = clean
+            m["use_summary"] = True
+            normalize_memory(m)
+            m["tokens"] = estimate_tokens(memory_body(m))
+            m["raw_tokens"] = estimate_tokens(m.get("content", ""))
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": True, "item": m, "sanitized": hits,
+                             "usage": resp.get("usage", {}), "input_truncated": cut})
         else:
             self._send(404, {"error": "not found"})
 
@@ -775,12 +842,21 @@ class Handler(BaseHTTPRequestHandler):
                     if "content" in data:
                         clean, hits = sanitize_text(data["content"], _cfg_secrets())
                         m["content"] = clean
+                    if "summary" in data:
+                        clean_sum, sum_hits = sanitize_text(str(data["summary"]), _cfg_secrets())
+                        m["summary"] = clean_sum
+                        for h in sum_hits:
+                            if h not in hits:
+                                hits.append(h)
+                    if "use_summary" in data:
+                        m["use_summary"] = bool(data["use_summary"])
                     if "tags" in data:
                         m["tags"] = sanitize_tags(data["tags"])
                     if "lifetime" in data and data["lifetime"] in ("permanent", "temporary"):
                         m["lifetime"] = data["lifetime"]
                     normalize_memory(m)
-                    m["tokens"] = estimate_tokens(m.get("content", ""))
+                    m["tokens"] = estimate_tokens(memory_body(m))
+                    m["raw_tokens"] = estimate_tokens(m.get("content", ""))
                     found = True
                     break
             save_json(MEM_FILE, mems)

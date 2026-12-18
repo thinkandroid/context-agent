@@ -69,6 +69,11 @@
   .mem-body{color:var(--muted);font-size:12.5px;margin:7px 0 6px;white-space:pre-wrap;word-break:break-word;max-height:80px;overflow:auto}
   .mem-foot{display:flex;align-items:center;flex-wrap:wrap;gap:5px 6px;color:#9aa0aa;font-size:11px}
   .mem-foot .btn{white-space:nowrap;flex:none}
+  .mem-ctrl{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);font-size:11px;color:var(--muted)}
+  .sum-flag{font-size:10px;padding:2px 6px;border-radius:5px;background:#eef0ff;color:var(--brand);white-space:nowrap}
+  .sumsw{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}
+  .sumsw input{accent-color:var(--brand)}
+  .chkline{display:flex;align-items:center;gap:6px;color:var(--ink)!important;font-size:12px!important;margin-top:8px!important}
   .tok{font-family:var(--mono)}
   .addform{border-top:1px solid var(--line);padding:12px 14px;background:#fafbfc}
   .addform input[type=text],.addform textarea,.addform select,.setf input,.setf textarea,.setf select{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit;background:#fff;color:var(--ink)}
@@ -265,8 +270,11 @@
     <div class="body setf">
       <label>标题</label>
       <input type="text" id="eTitle">
-      <label>内容</label>
+      <label>内容（全文，可任意修改）</label>
       <textarea id="eContent" rows="5"></textarea>
+      <label>内容提要（可自己改写；勾选后用提要代替全文进入上下文）</label>
+      <textarea id="eSummary" rows="3"></textarea>
+      <label class="chkline"><input type="checkbox" id="eUseSummary"> 用提要进入上下文（不勾则用全文）</label>
       <label>层级</label>
       <select id="eLayer">
         <option value="system">常驻指令</option>
@@ -361,6 +369,16 @@ function memCard(m){
   const lifeLabel = life==='temporary' ? '暂时' : '永久';
   const tags = (m.tags||[]).map(t=>'<span class="tag usertag" onclick="setFilter(\''+esc(t)+'\')">#'+esc(t)+'</span>').join('');
   const expiredFlag = m.expired ? '<span class="expired-flag">已过期·可清理</span>' : '';
+  const hasSum = !!m.summary;
+  const tok = hasSum
+    ? '~'+m.tokens+' tok（提要）/ 全文 ~'+(m.raw_tokens||0)+' tok'
+    : '~'+m.tokens+' tok';
+  const controls = hasSum ? `
+      <div class="mem-ctrl">
+        <button class="btn ghost sm" onclick="toggleFull(this,'${m.id}')">全文</button>
+        <label class="sumsw" title="勾选后，进入上下文的是提要而不是全文"><input type="checkbox" ${m.use_summary?'checked':''} onchange="toggleUseSummary('${m.id}',this.checked)">用提要入上下文</label>
+        <button class="btn ghost sm" onclick="aiSummary('${m.id}',this)" title="调用你配置的模型重新生成提要（会额外请求一次模型）">AI 提要</button>
+      </div>` : '';
   return `
     <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}" data-id="${m.id}">
       <div class="mem-top">
@@ -368,18 +386,47 @@ function memCard(m){
         <span class="mem-title" title="${esc(m.title)}">${esc(m.title)}</span>
         <button class="pin ${m.pin?'active':''}" title="常驻置顶" onclick="togglePin('${m.id}')">${m.pin?'★':'☆'}</button>
       </div>
-      <div class="mem-body">${esc(m.content)}</div>
+      <div class="mem-body">${esc(hasSum ? m.summary : m.content)}</div>
       <div class="mem-foot">
         <span class="life ${life}">${lifeLabel}</span>
+        ${hasSum ? '<span class="sum-flag">提要</span>' : ''}
         <span class="tag ${m.layer}">${LAYER[m.layer]||m.layer}</span>
         ${tags}
-        <span class="tok">~${m.tokens} tok</span>
+        <span class="tok">${tok}</span>
         ${expiredFlag}
         <span class="spacer" style="flex:1"></span>
         <button class="btn ghost sm" onclick="editMem('${m.id}')">编辑</button>
         <button class="btn ghost sm danger" onclick="delMem('${m.id}')">删除</button>
-      </div>
+      </div>${controls}
     </div>`;
+}
+function toggleFull(btn,id){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  const body = btn.closest('.mem').querySelector('.mem-body');
+  const showingFull = btn.dataset.on === '1';
+  body.textContent = showingFull ? (m.summary||m.content) : m.content;
+  btn.textContent = showingFull ? '全文' : '收起';
+  btn.dataset.on = showingFull ? '0' : '1';
+}
+async function toggleUseSummary(id,v){
+  await api('/api/memories/'+id, jopts('PUT',{use_summary:v}));
+  await loadMem(); refreshPreview();
+}
+async function aiSummary(id,btn){
+  if(btn){ btn.disabled=true; btn.textContent='生成中…'; }
+  try{
+    const d = await api('/api/summarize', jopts('POST',{id}), 180000);
+    if(!d.ok){ showErr(d.error||'生成提要失败'); return; }
+    await loadMem(); refreshPreview();
+    const note = document.getElementById('saveNote');
+    note.style.display='block';
+    note.textContent = '已生成 AI 提要' + (d.input_truncated?'（原文过长，仅取前 12000 字生成）':'') +
+      '。本次额外请求消耗 '+((d.usage&&d.usage.total_tokens)||0)+' tokens。可在「编辑」里继续修改提要。';
+    const el = document.querySelector('.mem[data-id="'+id+'"]');
+    if(el){ el.scrollIntoView({behavior:'smooth',block:'nearest'}); el.classList.add('flash'); }
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent='AI 提要'; }
+  }
 }
 function renderMem(){
   const box = document.getElementById('memList');
@@ -507,6 +554,8 @@ function editMem(id){
   EDIT_ID = id;
   document.getElementById('eTitle').value = m.title||'';
   document.getElementById('eContent').value = m.content||'';
+  document.getElementById('eSummary').value = m.summary||'';
+  document.getElementById('eUseSummary').checked = !!m.use_summary;
   document.getElementById('eLayer').value = m.layer||'note';
   document.getElementById('eTags').value = (m.tags||[]).join(', ');
   document.getElementById('eLife').value = m.lifetime||'permanent';
@@ -518,12 +567,14 @@ async function saveEdit(){
   if(!EDIT_ID) return;
   const title = document.getElementById('eTitle').value.trim();
   const content = document.getElementById('eContent').value.trim();
+  const summary = document.getElementById('eSummary').value.trim();
+  const useSummary = document.getElementById('eUseSummary').checked;
   const layer = document.getElementById('eLayer').value;
   const tg = document.getElementById('eTags').value.trim();
   const lf = document.getElementById('eLife').value;
   if(!content){ showErr('内容不能为空'); return; }
   const id = EDIT_ID;
-  await api('/api/memories/'+id, jopts('PUT',{title:title||'未命名',content,layer,
+  await api('/api/memories/'+id, jopts('PUT',{title:title||'未命名',content,summary,use_summary:useSummary,layer,
     tags:tg.split(/[,，]/).map(s=>s.trim()).filter(Boolean),
     lifetime:(lf==='temporary'?'temporary':'permanent')}));
   closeEdit(); await loadMem(); refreshPreview();
@@ -561,7 +612,7 @@ function renderPreview(d){
   bar.className = d.over_budget?'over':(pct>75?'warn':'');
   document.getElementById('warnBox').textContent = d.warning||'';
   document.getElementById('incList').innerHTML = s.included_items.length
-    ? '已纳入：'+s.included_items.map(x=>esc(x.title)+(x.pin?' ★':'')).join('、')
+    ? '已纳入：'+s.included_items.map(x=>esc(x.title)+(x.pin?' ★':'')+(x.use_summary?' 〔提要〕':'')).join('、')
     : '当前没有记忆进入上下文。';
 }
 
@@ -637,7 +688,7 @@ async function doChat(){
   // 问答已由后端自动写为暂时记忆，这里只负责刷新列表并高亮新条目
   const note = document.getElementById('saveNote');
   note.style.display = 'block';
-  note.textContent = '本轮问答已自动存入记忆池（暂时记忆，默认不纳入上下文）。想长期保留，点左侧卡片「编辑」把生命周期改成永久。';
+  note.textContent = '本轮问答已全文存入记忆池（暂时记忆，默认不纳入上下文），并自动生成内容提要，默认用提要进入上下文。可在卡片上展开全文、切换「用提要入上下文」，或点「编辑」改写提要 / 改成永久。';
   if(d.saved){
     if(d.saved.sanitized && d.saved.sanitized.length){
       note.textContent += ' 敏感信息已脱敏：'+d.saved.sanitized.join('、')+'。';
