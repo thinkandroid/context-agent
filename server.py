@@ -1007,15 +1007,18 @@ SUMMARY_GROUP_MAX = 600            # 话题块提要长度上限（全文永不�
 
 
 def _merged_rounds(item):
-    """把一个条目展开成最原始的轮次列表（普通轮=1 轮，合并块=N 轮）。"""
+    """把一个条目展开成最原始的轮次列表（普通轮=1 轮，合并块=N 轮）。
+    每轮都带上自己的 include，避免合并→拆开后逐条勾选被压平。"""
     if item.get("type") == "merged":
         return [{"question": str(r.get("question") or ""),
                  "answer": str(r.get("answer") or ""),
-                 "ts": str(r.get("ts") or "")}
+                 "ts": str(r.get("ts") or ""),
+                 "include": bool(r.get("include", item.get("include", True)))}
                 for r in (item.get("rounds") or []) if isinstance(r, dict)]
     return [{"question": str(item.get("question") or ""),
              "answer": str(item.get("answer") or ""),
-             "ts": str(item.get("ts") or "")}]
+             "ts": str(item.get("ts") or ""),
+             "include": bool(item.get("include", True))}]
 
 
 def _merged_pair(item):
@@ -1100,6 +1103,7 @@ def session_state(config):
         "items": active,
         "selected": selected,
         "selected_ids": [x["id"] for x in selected],
+        "window_ids": [x["id"] for x in active],
         "all": items,
         "total": len(items),
         "merged_count": sum(1 for x in items if x.get("type") == "merged"),
@@ -1229,7 +1233,8 @@ def unmerge_session(sid):
         return False
     restored = [{"id": uuid.uuid4().hex[:12], "type": "round",
                  "question": r["question"], "answer": r["answer"], "ts": r["ts"],
-                 "include": bool(item.get("include", True))}
+                 # 优先用每轮存下来的勾选；旧话题块没有该字段时回退到块级值
+                 "include": bool(r.get("include", item.get("include", True)))}
                 for r in item.get("rounds", [])]
     items[pos:pos + 1] = restored
     save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
@@ -1695,6 +1700,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg, providers = normalize_providers(load_config())
             key = cfg.get("api_key", "")
             masked = (key[:6] + "••••" + key[-4:]) if len(key) > 10 else ("已填写" if key else "")
+            env_name = next((n for n in ENV_KEY_NAMES if os.environ.get(n, "").strip()), "")
             tool_list = []
             for t in TOOLS:
                 fn = t["function"]
@@ -1702,7 +1708,9 @@ class Handler(BaseHTTPRequestHandler):
                 kind = "通用兜底" if "通用工具" in desc else ("专用" if "专用工具" in desc else "")
                 tool_list.append({"name": fn["name"], "kind": kind, "description": desc})
             self._send(200, {"config": public_config(cfg, providers), "key_masked": masked,
-                             "has_key": bool(key), "modes": ANSWER_MODES, "tools": tool_list,
+                             "has_key": bool(key), "key_source": "env" if env_name else "file",
+                             "key_env_name": env_name,
+                             "modes": ANSWER_MODES, "tools": tool_list,
                              "presets": PROVIDER_PRESETS,
                              "active_provider_id": cfg.get("active_provider_id"),
                              **model_list(cfg)})
@@ -1738,15 +1746,18 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         if path == "/api/config":
             cfg, providers = normalize_providers(load_config())
+            env_name = next((n for n in ENV_KEY_NAMES if os.environ.get(n, "").strip()), "")
+            key_ignored = bool(env_name and data.get("api_key"))
             for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt",
                       "session_enabled", "session_rounds"):
-                if k in data:
+                # 环境变量模式下忽略设置页提交的 Key，并明确回报，避免「改了却没生效」
+                if k in data and not (k == "api_key" and env_name):
                     cfg[k] = data[k]
             # 手填的端点/Key、以及当前选中的模型，同步回当前服务商，避免切换后被覆盖
             p = active_provider(cfg, providers)
             if "base_url" in data:
                 p["base_url"] = str(data["base_url"] or "")
-            if "api_key" in data:
+            if "api_key" in data and not env_name:
                 p["api_key"] = str(data["api_key"] or "")
             if "model" in data:
                 p["last_model"] = str(data["model"] or "")
@@ -1760,6 +1771,8 @@ class Handler(BaseHTTPRequestHandler):
                 cfg["custom_models"] = clean
             save_config(cfg)
             self._send(200, {"ok": True, "config": public_config(cfg, providers),
+                             "key_source": "env" if env_name else "file",
+                             "key_env_name": env_name, "key_ignored": key_ignored,
                              "presets": PROVIDER_PRESETS, "active_provider_id": cfg.get("active_provider_id"),
                              **model_list(cfg)})
         elif path == "/api/providers":
@@ -2052,7 +2065,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/session/include":
             # 逐条勾选会话历史是否进入 context（与「合并选择」是两套独立选择）
             n = set_session_include(data.get("ids"), as_bool(data.get("include", True)))
-            self._send(200, {"ok": True, "affected": n, **session_state(load_config())})
+            out = {"ok": n > 0, "affected": n, **session_state(load_config())}
+            if not n:
+                out["error"] = "没有找到这些会话条目"
+            self._send(200, out)
         elif path == "/api/session/merge":
             cfg = load_config()
             use_summary = bool(data.get("use_summary", True))

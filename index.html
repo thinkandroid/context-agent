@@ -489,6 +489,7 @@ const LAYER = {system:'常驻指令',knowledge:'项目知识',history:'历史会
 let CONFIG = null, MEM = [], LAST = null, MODES = {};
 let MODELS = [], MODEL_SOURCE = 'catalog', MODEL_UPDATED = '';
 let PROVIDERS = [], PRESETS = [], ACTIVE_PID = '', KEY_SET = false, PRESET_SEL = 'custom';
+let KEY_SOURCE = 'file', KEY_ENV_NAME = '';
 let ALL_TAGS = [], ACTIVE_TAG = null, GROUP_BY_TAG = false, TEMP_TTL = 30;
 let VIEW = 'all', SORT = 'recent', SEARCH = '', PAGE = 1, PAGE_SIZE = 30, STATS = null;
 let RECS = [], REC_Q = '', REC_TIMER = null;
@@ -522,9 +523,11 @@ async function loadConfig(){
   PRESETS = d.presets || [];
   ACTIVE_PID = d.active_provider_id || (PROVIDERS.find(p=>p.active)||{}).id || '';
   KEY_SET = !!d.has_key;
+  KEY_SOURCE = d.key_source || 'file';
+  KEY_ENV_NAME = d.key_env_name || '';
   renderQuickModel(); renderProviderUI();
   const b = document.getElementById('keyBadge');
-  if(d.has_key){ b.textContent='Key '+d.key_masked; b.className='badge on'; }
+  if(d.has_key){ b.textContent='Key '+d.key_masked+(KEY_SOURCE==='env'?' · 环境变量':''); b.className='badge on'; }
   else { b.textContent='未配置 Key'; b.className='badge'; }
   const tools = d.tools || [];
   const label = document.getElementById('toolsLabel');
@@ -606,7 +609,7 @@ function memCard(m){
   return `
     <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}${m.archived?' archived':''}" data-id="${m.id}">
       <div class="mem-top">
-        <label class="sw"><input type="checkbox" ${m.include?'checked':''} onchange="toggleInc('${m.id}',this.checked)"><span class="track"></span></label>
+        <label class="sw" title="${m.archived?'已归档，不进上下文；恢复后按归档前的勾选还原':'纳入上下文'}"><input type="checkbox" ${m.include?'checked':''}${m.archived?' disabled':''} onchange="toggleInc('${m.id}',this.checked)"><span class="track"></span></label>
         <span class="mem-title" title="${esc(m.title)}">${esc(m.title)}</span>
         <button class="pin ${m.pin?'active':''}" title="常驻置顶" onclick="togglePin('${m.id}')">${m.pin?'★':'☆'}</button>
       </div>
@@ -778,6 +781,8 @@ function mdRender(src){
 }
 
 async function toggleInc(id,v){
+  const m = MEM.find(x=>x.id===id);
+  if(m && m.archived){ showErr('已归档的记忆不进上下文，请先恢复'); await loadMem(); return; }
   const d = await api('/api/memories/'+id, jopts('PUT',{include:v}));
   if(d && d.ok===false) showErr('更新失败：'+(d.error||'未找到该记忆'));
   await loadMem(); refreshPreview();
@@ -1180,7 +1185,7 @@ function onProviderSel(){
   if(s && s.value && s.value!==ACTIVE_PID){ /* 仅查看，不自动切换；顶栏/保存时切换 */ }
   const p = PROVIDERS.find(x=>x.id===(s?s.value:ACTIVE_PID)) || curProvider();
   if(box) box.textContent = (p.name||'未选择')+' · '+(p.base_url||'未设置地址')+
-    '　｜　Key：'+(p.key_masked||'未填写')+'　｜　模型列表：'+(p.models_endpoint||'按地址推导')+
+    '　｜　Key：'+(p.key_masked||'未填写')+(KEY_SOURCE==='env'?'（来自环境变量 '+KEY_ENV_NAME+'）':'')+'　｜　模型列表：'+(p.models_endpoint||'按地址推导')+
     (p.note?'　｜　'+p.note:'');
   const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.value=v||''; };
   set('pName',p.name); set('pBase',p.base_url); set('pModels',p.models_endpoint); set('pSample',p.sample_model);
@@ -1338,7 +1343,9 @@ function openSettings(){
   document.getElementById('sBudget').value=CONFIG.budget;
   document.getElementById('sPrompt').value=CONFIG.system_prompt||'';
   initModelSelect();
-  document.getElementById('keyLine').textContent = (KEY_SET ? ('当前已配置 Key，留空则保留原值') : '当前未配置 Key');
+  document.getElementById('keyLine').textContent = KEY_SOURCE==='env'
+    ? '当前 Key 来自环境变量 '+KEY_ENV_NAME+'，此处填写不会生效；如需更换请修改环境变量后重启服务。'
+    : (KEY_SET ? '当前已配置 Key，留空则保留原值' : '当前未配置 Key');
   renderProviderUI();
   highlightMode();
   document.getElementById('mask').classList.add('show');
@@ -1356,11 +1363,14 @@ async function saveSettings(){
     system_prompt:document.getElementById('sPrompt').value
   };
   const k = document.getElementById('sKey').value.trim();
-  if(k) body.api_key = k;
+  if(k && KEY_SOURCE!=='env') body.api_key = k;   // env 模式下不提交，避免「保存成功却没生效」
   const d = await api('/api/config', jopts('POST',body));
   if(!d.ok){ showErr(d.error||'保存失败'); return; }
   closeSettings(); await loadConfig(); refreshPreview();
-  sessNote('设置已保存，当前模型：'+model);
+  if(k && KEY_SOURCE==='env')
+    sessNote('其它设置已保存；当前 Key 来自环境变量 '+KEY_ENV_NAME+'，这里填的 Key 未生效。要换 Key 请改环境变量后重启服务。');
+  else
+    sessNote('设置已保存，当前模型：'+model);
 }
 
 /* ---- 多轮会话历史（显式开关，默认关闭） ---- */
@@ -1393,14 +1403,16 @@ function sessNote(msg){
 function renderSessionList(){
   const d = SESSION || {enabled:false,rounds:3,items:[],all:[],total:0};
   const all = d.all || d.items || [];
+  const win = new Set(d.window_ids || (d.items||[]).map(x=>x.id));
   document.getElementById('sessionTip').textContent = d.enabled
-    ? '已开启：轮数窗口内 '+d.items.length+' 条，其中你勾选的 '+(d.selected||[]).length+' 条作为 user/assistant 消息进入 context。左侧勾选框用于「合并 / 批量操作」，卡片下方「带入 context」用于逐条决定进不进上下文；全文模式＝多轮原文按顺序拼进同一条 assistant 消息，切「用提要入上下文」才是真正的文字压缩。'
+    ? '已开启：轮数窗口内 '+d.items.length+' 条，其中你勾选的 '+(d.selected||[]).length+' 条作为 user/assistant 消息进入 context。窗口外条目不能带入（勾选框已禁用，标「超出窗口」），想让更早的轮次生效请调大轮数。左侧勾选框用于「合并 / 批量操作」，卡片下方「带入 context」用于逐条决定进不进上下文；全文模式＝多轮原文按顺序拼进同一条 assistant 消息，切「用提要入上下文」才是真正的文字压缩。'
     : '当前关闭：历史问答仍然记录，但不会带入 context。打开提问区的开关即可启用。';
   document.getElementById('selCount').textContent = '已选 '+SESSION_SEL.size+' 条';
   document.getElementById('sessionList').innerHTML = all.length
     ? all.slice().reverse().map(h=>{
         const merged = h.type==='merged';
         const rounds = merged ? (h.rounds||[]) : [];
+        const inWin = win.has(h.id);
         const qs = merged ? rounds.map((r,i)=>(i+1)+'. '+esc(r.question||'')).join('<br>') : esc(h.question||'');
         const body = merged
           ? (h.use_summary ? esc(h.summary||'（还没有提要）') : '全文模式：'+rounds.length+' 轮问答，合并为 1 对消息进入 context')
@@ -1411,13 +1423,14 @@ function renderSessionList(){
             '<span class="sess-tag '+(merged?'merged':'')+'">'+(merged?'合并 · '+rounds.length+' 轮':'单轮')+'</span>'+
             (merged?'<span class="sess-tag '+(h.use_summary?'active':'')+'">'+(h.use_summary?'提要模式':'全文模式')+'</span>':'')+
             (sessActive(h.id)?'<span class="sess-tag active">当前带入</span>':'')+
+            (!inWin?'<span class="sess-tag off">超出窗口（'+d.rounds+'）</span>':'')+
             (h.include===false?'<span class="sess-tag off">已移出</span>':'')+
             '<b>'+(merged?'话题：'+esc(h.topic||''):'问：'+esc(h.question||''))+'</b></div>'+
             (merged?'<div class="a" style="color:var(--muted);margin-top:4px">'+qs+'</div>':'')+
             '<div class="a">'+body+'</div>'+
             '<div class="ts">'+esc(h.ts||'')+'</div>'+
             '<div class="sess-ops">'+
-              '<label title="逐条决定这条历史是否进入 context"><input type="checkbox" '+(h.include!==false?'checked':'')+' onchange="toggleSessInclude(\''+h.id+'\',this.checked)">带入 context</label>'+
+              '<label title="'+(inWin?'逐条决定这条历史是否进入 context':'超出轮数窗口（'+d.rounds+' 条），勾选不会生效；可调大轮数')+'"><input type="checkbox" '+(h.include!==false?'checked':'')+(inWin?'':' disabled')+' onchange="toggleSessInclude(\''+h.id+'\',this.checked)">带入 context'+(inWin?'':'（窗口外）')+'</label>'+
               (merged
                 ? '<button onclick="openTopic(\''+h.id+'\')">编辑话题 / 提要</button>'+
                   '<label><input type="checkbox" '+(h.use_summary?'checked':'')+' onchange="toggleTopicSummary(\''+h.id+'\',this.checked)">用提要入上下文</label>'+
@@ -1435,15 +1448,21 @@ function toggleSessPick(id,v){
 }
 async function toggleSessInclude(id,v){
   const d = await api('/api/session/include', jopts('POST',{ids:[id],include:v}));
-  if(!d.ok){ showErr('设置失败'); return; }
+  if(!d.ok){ showErr(d.error||'设置失败'); return; }
+  if(!d.affected){ showErr('没有找到这条会话记录'); return; }
   await sessRefresh();
 }
 async function includeSelected(v){
   if(!SESSION_SEL.size){ showErr('请先在左侧勾选要操作的条目'); return; }
-  const d = await api('/api/session/include', jopts('POST',{ids:[...SESSION_SEL],include:v}));
-  if(!d.ok){ showErr('设置失败'); return; }
+  const win = new Set((SESSION&&SESSION.window_ids)||[]);
+  const ids = [...SESSION_SEL].filter(x=>win.has(x));
+  const skipped = SESSION_SEL.size - ids.length;
+  if(!ids.length){ showErr('所选条目都超出轮数窗口，勾选不会生效；请先调大轮数'); return; }
+  const d = await api('/api/session/include', jopts('POST',{ids,include:v}));
+  if(!d.ok){ showErr(d.error||'设置失败'); return; }
+  if(!d.affected){ showErr('没有找到这些会话条目'); return; }
   await sessRefresh();
-  sessNote('已把 '+d.affected+' 条历史'+(v?'带入':'移出')+' context，预览已刷新；左侧勾选仍保留用于合并。');
+  sessNote('已把 '+d.affected+' 条历史'+(v?'带入':'移出')+' context，预览已刷新'+(skipped?'；跳过 '+skipped+' 条窗口外条目':'')+'；左侧勾选仍保留用于合并。');
 }
 function selectAllSession(){ (SESSION.all||[]).forEach(x=>SESSION_SEL.add(x.id)); renderSessionList(); }
 function clearSessionSel(){ SESSION_SEL.clear(); renderSessionList(); }
