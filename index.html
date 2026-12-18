@@ -983,6 +983,7 @@ async function applyChatResult(d, q){
   ans.classList.add('md');
   LAST = {question:q, answer:d.content};
   document.getElementById('question').value = '';   // 回答完成后清空输入框，方便问下一个
+  await loadSession();   // 后端已记录本轮会话，刷新「带入 N 轮（已记录 N 轮）」显示
   RECS=[]; REC_Q=''; document.getElementById('recBox').style.display='none';
   // 问答已由后端自动写为暂时记忆，这里只负责刷新列表并高亮新条目
   const note = document.getElementById('saveNote');
