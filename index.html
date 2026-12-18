@@ -201,6 +201,9 @@
   <span class="sub">用户可控 Context Agent · 原型</span>
   <span class="spacer"></span>
   <span class="badge" id="keyBadge">未配置 Key</span>
+  <span style="font-size:12px;color:var(--muted)">服务商</span>
+  <select id="quickProvider" onchange="quickProviderChange(this.value)" title="快速切换服务商"
+          style="width:auto;max-width:150px;padding:5px 8px;font-size:12px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)"></select>
   <span style="font-size:12px;color:var(--muted)">模型</span>
   <select id="quickModel" onchange="quickModelChange(this.value)" title="快速切换当前模型"
           style="width:auto;max-width:190px;padding:5px 8px;font-size:12px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)"></select>
@@ -322,7 +325,32 @@
     <h3>模型与预算设置</h3>
     <div class="body setf">
       <div class="keyline" id="keyLine"></div>
-      <label>API Key（智谱 open.bigmodel.cn 创建，填入后点保存）</label>
+      <label>服务商（切换后 Base URL / Key / 模型清单一起切换）</label>
+      <div class="row" style="gap:6px;align-items:center">
+        <select id="sProvider" onchange="onProviderSel()" style="flex:1;min-width:0"></select>
+        <button type="button" class="btn sm" onclick="testProvider(this)" style="flex:none">测试连接</button>
+        <button type="button" class="btn sm danger" onclick="askDelProvider()" style="flex:none">删除</button>
+      </div>
+      <div class="keyline" id="providerInfo" style="margin-top:8px"></div>
+      <details style="margin-top:8px">
+        <summary style="font-size:12px;color:var(--brand);cursor:pointer">添加 / 更新服务商（DeepSeek、Kimi 等）</summary>
+        <div class="setf" style="margin-top:8px;font-size:12px">
+          <label>从预设填充（点一下填好地址，Key 仍需自己填）</label>
+          <div class="row" style="flex-wrap:wrap;gap:4px" id="presetBtns"></div>
+          <label>名称</label><input type="text" id="pName">
+          <label>Base URL（chat/completions 完整地址）</label><input type="text" id="pBase">
+          <label>API Key（新增时填；更新时留空＝不改）</label>
+          <input type="text" id="pKey" placeholder="粘贴该服务商的 API Key">
+          <label>模型列表地址（可留空，按 Base URL 推导）</label><input type="text" id="pModels">
+          <label>示例模型名（该服务商没有 /models 接口时用它）</label><input type="text" id="pSample">
+          <div class="row" style="gap:6px;margin-top:8px">
+            <button type="button" class="btn sm" onclick="addProvider()">添加并切换</button>
+            <button type="button" class="btn sm" onclick="updateProvider()">更新当前服务商</button>
+          </div>
+          <div class="keyline" id="providerMsg" style="margin-top:8px"></div>
+        </div>
+      </details>
+      <label>API Key（当前服务商的 Key，填入后点保存；留空则保留原值）</label>
       <input type="text" id="sKey" placeholder="粘贴 API Key；留空则保留原值">
       <label>接口地址 Base URL</label>
       <input type="text" id="sUrl">
@@ -457,6 +485,7 @@
 const LAYER = {system:'常驻指令',knowledge:'项目知识',history:'历史会话',note:'临时笔记'};
 let CONFIG = null, MEM = [], LAST = null, MODES = {};
 let MODELS = [], MODEL_SOURCE = 'catalog', MODEL_UPDATED = '';
+let PROVIDERS = [], PRESETS = [], ACTIVE_PID = '', KEY_SET = false, PRESET_SEL = 'custom';
 let ALL_TAGS = [], ACTIVE_TAG = null, GROUP_BY_TAG = false, TEMP_TTL = 30;
 let VIEW = 'all', SORT = 'recent', SEARCH = '', PAGE = 1, PAGE_SIZE = 30, STATS = null;
 let RECS = [], REC_Q = '', REC_TIMER = null;
@@ -486,7 +515,11 @@ async function loadConfig(){
   MODELS = d.models || [];
   MODEL_SOURCE = d.model_source || 'catalog';
   MODEL_UPDATED = d.model_updated || '';
-  renderQuickModel();
+  PROVIDERS = d.config.providers || [];
+  PRESETS = d.presets || [];
+  ACTIVE_PID = d.active_provider_id || (PROVIDERS.find(p=>p.active)||{}).id || '';
+  KEY_SET = !!d.has_key;
+  renderQuickModel(); renderProviderUI();
   const b = document.getElementById('keyBadge');
   if(d.has_key){ b.textContent='Key '+d.key_masked; b.className='badge on'; }
   else { b.textContent='未配置 Key'; b.className='badge'; }
@@ -790,6 +823,12 @@ async function doConfirm(){
     if(!d.ok){ showErr(d.error||'操作失败'); return; }
     SESSION_SEL.delete(p.id);
     await sessRefresh();
+    return;
+  } else if(p.kind==='provider_del'){
+    const d = await api('/api/providers', jopts('POST',{action:'remove',id:p.id}));
+    if(!d.ok){ showErr(d.error||'删除服务商失败'); return; }
+    await loadConfig(); initModelSelect(); refreshPreview();
+    sessNote('已删除服务商，当前服务商：'+curProvider().name);
     return;
   } else if(p.kind==='export'){
     await doExport(!!(document.getElementById('expKey')||{}).checked);
@@ -1108,6 +1147,88 @@ function applyMode(name){
   if(MODES[name]) document.getElementById('sPrompt').value = MODES[name];
   highlightMode();
 }
+/* ---- 多服务商：预设 / 切换 / 添加 / 测试 / 删除 ---- */
+function curProvider(){ return PROVIDERS.find(p=>p.id===ACTIVE_PID) || PROVIDERS[0] || {}; }
+function providerMsg(t){ const b=document.getElementById('providerMsg'); if(b) b.textContent=t; }
+function renderProviderUI(){
+  const opts = PROVIDERS.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+(p.has_key?'':' · 未填 Key')+(p.active?'（当前）':'')+'</option>').join('');
+  const q = document.getElementById('quickProvider'), s = document.getElementById('sProvider');
+  if(q){ q.innerHTML=opts; q.value=ACTIVE_PID; }
+  if(s){ s.innerHTML=opts; s.value=ACTIVE_PID; }
+  const pb = document.getElementById('presetBtns');
+  if(pb) pb.innerHTML = PRESETS.map(p=>'<button type="button" class="btn sm" style="flex:none" onclick="fillPreset(\''+esc(p.key)+'\')">'+esc(p.name)+'</button>').join('');
+  onProviderSel();
+}
+function onProviderSel(){
+  const s=document.getElementById('sProvider'), box=document.getElementById('providerInfo');
+  if(s && s.value && s.value!==ACTIVE_PID){ /* 仅查看，不自动切换；顶栏/保存时切换 */ }
+  const p = PROVIDERS.find(x=>x.id===(s?s.value:ACTIVE_PID)) || curProvider();
+  if(box) box.textContent = (p.name||'未选择')+' · '+(p.base_url||'未设置地址')+
+    '　｜　Key：'+(p.key_masked||'未填写')+'　｜　模型列表：'+(p.models_endpoint||'按地址推导')+
+    (p.note?'　｜　'+p.note:'');
+  const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.value=v||''; };
+  set('pName',p.name); set('pBase',p.base_url); set('pModels',p.models_endpoint); set('pSample',p.sample_model);
+  PRESET_SEL = p.preset || 'custom';
+}
+function fillPreset(key){
+  const p = PRESETS.find(x=>x.key===key); if(!p) return;
+  PRESET_SEL = key;
+  const set=(id,v)=>{ const e=document.getElementById(id); if(e) e.value=v||''; };
+  set('pName',p.name); set('pBase',p.base_url); set('pModels',p.models_endpoint); set('pSample',p.sample_model);
+  providerMsg('已填充「'+p.name+'」预设：'+p.note+'。填入该服务商的 API Key 后点「添加并切换」。');
+}
+async function quickProviderChange(v){
+  if(!v || v===ACTIVE_PID) return;
+  const d = await api('/api/providers', jopts('POST',{action:'activate',id:v}));
+  if(!d.ok){ showErr(d.error||'切换服务商失败'); renderProviderUI(); return; }
+  await loadConfig(); refreshPreview();
+  sessNote('已切换到服务商「'+d.provider_name+'」，模型清单已更新（'+d.model_count+' 个）');
+}
+function askDelProvider(){
+  const p=curProvider();
+  if(PROVIDERS.length<=1){ showErr('至少保留一个服务商'); return; }
+  openConfirm('删除服务商','将删除「'+p.name+'」及其保存的 Key；其他服务商不受影响。','确认删除',{kind:'provider_del',id:p.id});
+}
+async function addProvider(){
+  const get=id=>((document.getElementById(id)||{}).value||'').trim();
+  const d = await api('/api/providers', jopts('POST',{
+    action:'add', activate:true,
+    preset:PRESET_SEL,
+    name:get('pName'), base_url:get('pBase'), api_key:get('pKey'),
+    models_endpoint:get('pModels'), sample_model:get('pSample')
+  }));
+  if(!d.ok){ providerMsg('添加失败：'+(d.error||'未知错误')); return; }
+  await loadConfig(); initModelSelect(); refreshPreview();
+  const k=document.getElementById('pKey'); if(k) k.value='';
+  providerMsg('已添加并切换：现在模型下拉是这个服务商的清单（'+d.model_count+' 个，来源 '+modelSourceText()+'）。');
+  sessNote('已添加服务商并切换，当前模型：'+CONFIG.model);
+}
+async function updateProvider(){
+  const get=id=>((document.getElementById(id)||{}).value||'').trim();
+  const d = await api('/api/providers', jopts('POST',{
+    action:'update', id:document.getElementById('sProvider').value,
+    name:get('pName'), base_url:get('pBase'), api_key:get('pKey'),
+    models_endpoint:get('pModels'), sample_model:get('pSample')
+  }));
+  if(!d.ok){ providerMsg('更新失败：'+(d.error||'未知错误')); return; }
+  await loadConfig(); initModelSelect(); refreshPreview();
+  const k=document.getElementById('pKey'); if(k) k.value='';
+  providerMsg('已更新当前服务商；点「测试连接」可验证 Key 与端点。');
+}
+async function testProvider(btn){
+  const old=btn.textContent; btn.disabled=true; btn.textContent='测试中…';
+  try{
+    const get=id=>((document.getElementById(id)||{}).value||'').trim();
+    const d = await api('/api/providers', jopts('POST',{
+      action:'test', id:document.getElementById('sProvider').value,
+      api_key:get('pKey'), base_url:get('pBase'), models_endpoint:get('pModels')
+    }));
+    providerMsg(d.ok
+      ? '连接成功：'+d.endpoint+' 返回 '+d.count+' 个模型'+(d.ids.length?'（'+d.ids.slice(0,6).join('、')+(d.count>6?' …':'')+'）':'')
+      : '连接失败：'+(d.error||'未知错误')+'　地址：'+(d.endpoint||'未设置'));
+  }finally{ btn.disabled=false; btn.textContent=old; }
+}
+
 /* ---- 多模型可选：接口真实清单 + 快速切换 + 自定义 ---- */
 function modelSourceText(){
   return MODEL_SOURCE==='live' ? '接口实时拉取' : (MODEL_SOURCE==='cache' ? '本地缓存（6 小时内）' : '内置兜底清单');
@@ -1132,6 +1253,7 @@ function renderModelInfo(){
   const m = MODELS.find(x=>x.id===id);
   info.textContent = (m ? m.id+' · '+m.note+' · '+m.ctx
                         : (id ? '自定义模型 '+id+' · 说明以接口文档为准' : '请选择模型'))
+    + '　｜　服务商：'+(curProvider().name||'未选择')
     + '　｜　清单来源：'+modelSourceText()+'，共 '+MODELS.length+' 个'
     + (MODEL_UPDATED ? '（'+MODEL_UPDATED+' 更新）' : '');
 }
@@ -1200,7 +1322,8 @@ function openSettings(){
   document.getElementById('sBudget').value=CONFIG.budget;
   document.getElementById('sPrompt').value=CONFIG.system_prompt||'';
   initModelSelect();
-  document.getElementById('keyLine').textContent = (CONFIG.api_key ? ('当前已配置 Key，留空则保留原值') : '当前未配置 Key');
+  document.getElementById('keyLine').textContent = (KEY_SET ? ('当前已配置 Key，留空则保留原值') : '当前未配置 Key');
+  renderProviderUI();
   highlightMode();
   document.getElementById('mask').classList.add('show');
 }

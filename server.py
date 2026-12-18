@@ -67,74 +67,195 @@ MODEL_NOTES = {mid: {"note": note, "ctx": ctx} for mid, note, ctx in MODEL_CATAL
 MODEL_CACHE_TTL = 6 * 3600        # 实时清单缓存 6 小时，点「刷新列表」可强制拉取
 
 
+# ============ 服务商（多模型厂商接入） ============
+# 预设只提供端点与示例模型，API Key 由用户自己填
+PROVIDER_PRESETS = [
+    {"key": "zhipu", "name": "智谱 GLM", "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+     "models_endpoint": "https://open.bigmodel.cn/api/paas/v4/models", "sample_model": "glm-5.3-flash",
+     "note": "默认服务商，支持 Function Calling 与流式"},
+    {"key": "deepseek", "name": "DeepSeek", "base_url": "https://api.deepseek.com/v1/chat/completions",
+     "models_endpoint": "https://api.deepseek.com/models", "sample_model": "deepseek-v4-flash",
+     "note": "OpenAI 兼容；GET /models 返回 deepseek-flash、deepseek-v4-pro 等"},
+    {"key": "moonshot", "name": "Moonshot Kimi", "base_url": "https://api.moonshot.cn/v1/chat/completions",
+     "models_endpoint": "https://api.moonshot.cn/v1/models", "sample_model": "kimi-k3",
+     "note": "OpenAI 兼容；K3 系列支持 reasoning_effort"},
+    {"key": "dashscope", "name": "阿里百炼（通义）", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+     "models_endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/models", "sample_model": "qwen-plus",
+     "note": "DashScope OpenAI 兼容模式；若无模型列表接口，手动填模型名即可"},
+    {"key": "custom", "name": "自定义 OpenAI 兼容", "base_url": "", "models_endpoint": "",
+     "sample_model": "", "note": "任何兼容 /chat/completions 的端点，自己填地址与模型名"},
+]
+PRESET_MAP = {p["key"]: p for p in PROVIDER_PRESETS}
+
+
+def _preset_for_url(url):
+    u = str(url or "")
+    for p in PROVIDER_PRESETS:
+        if p["base_url"] and p["key"] != "custom" and p["base_url"].split("/")[2] in u:
+            return p["key"]
+    return "custom"
+
+
+def normalize_providers(cfg):
+    """旧配置一次性迁移为服务商列表；返回更新后的配置（可能落盘）。"""
+    providers = cfg.get("providers")
+    if not isinstance(providers, list) or not providers:
+        key = str(cfg.get("api_key") or "")
+        preset = _preset_for_url(cfg.get("base_url"))
+        p = dict(PRESET_MAP[preset])
+        providers = [{"id": preset, "preset": preset, "name": p["name"],
+                      "base_url": str(cfg.get("base_url") or p["base_url"]),
+                      "api_key": key,
+                      "models_endpoint": p["models_endpoint"],
+                      "sample_model": p["sample_model"],
+                      "last_model": str(cfg.get("model") or p["sample_model"]),
+                      "note": p["note"]}]
+        cfg["providers"] = providers
+        cfg["active_provider_id"] = preset
+        save_json(CONFIG_FILE, cfg)
+    else:
+        providers = [dict(p) for p in providers if isinstance(p, dict)]
+        cfg["providers"] = providers
+    return cfg, providers
+
+
+def active_provider(cfg, providers=None):
+    providers = providers if providers is not None else (cfg.get("providers") or [])
+    pid = str(cfg.get("active_provider_id") or "")
+    return next((p for p in providers if p.get("id") == pid), providers[0] if providers else {})
+
+
+def apply_provider(cfg, pid, providers=None):
+    """把某个服务商的端点/Key 写成当前生效配置（调用链无需改动）。"""
+    providers = providers if providers is not None else (cfg.get("providers") or [])
+    p = next((x for x in providers if x.get("id") == str(pid)), None)
+    if p is None:
+        return cfg, None
+    cfg["base_url"] = str(p.get("base_url") or "")
+    cfg["api_key"] = str(p.get("api_key") or "")
+    cfg["active_provider_id"] = p["id"]
+    model = str(p.get("last_model") or p.get("sample_model") or cfg.get("model") or "")
+    if model:
+        cfg["model"] = model
+    cfg["providers"] = providers
+    save_json(CONFIG_FILE, cfg)
+    return cfg, p
+
+
+def public_providers(cfg, providers=None):
+    """给界面的服务商列表：Key 一律脱敏，不返回明文。"""
+    providers = providers if providers is not None else (cfg.get("providers") or [])
+    cur = active_provider(cfg, providers).get("id")
+    out = []
+    for p in providers:
+        key = str(p.get("api_key") or "")
+        masked = (key[:6] + "••••" + key[-4:]) if len(key) > 10 else ("已填写" if key else "")
+        out.append({"id": p.get("id"), "preset": p.get("preset", "custom"),
+                    "name": p.get("name") or p.get("id"),
+                    "base_url": p.get("base_url", ""), "models_endpoint": p.get("models_endpoint", ""),
+                    "sample_model": p.get("sample_model", ""), "last_model": p.get("last_model", ""),
+                    "note": p.get("note", ""), "key_masked": masked, "has_key": bool(key),
+                    "active": p.get("id") == cur})
+    return out
+
+
+def public_config(cfg, providers=None):
+    """GET /api/config 返回的配置：不含任何明文 Key。"""
+    out = dict(cfg)
+    out["api_key"] = ""
+    out["providers"] = public_providers(cfg, providers)
+    return out
+
+
 def _models_endpoint(base_url):
     base = str(base_url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):
         return base[:-len("/chat/completions")] + "/models"
-    return base + "/models"
+    if base.endswith("/v1"):
+        return base + "/models"
+    if base:
+        return base.rstrip("/") + "/v1/models" if "/v1/" not in base else base.split("/v1/")[0] + "/v1/models"
+    return ""
 
 
-def fetch_live_models(config):
-    """用已配置的 Key 拉取接口真实可用的模型清单；失败返回 None。"""
-    key = str(config.get("api_key") or "").strip()
-    url = _models_endpoint(config.get("base_url"))
-    if not key or not url.startswith("http"):
-        return None
+def fetch_live_models(key, url):
+    """GET /models 拉取真实可用模型；失败返回 (None, 错误文本)。"""
+    key, url = str(key or "").strip(), str(url or "").strip()
+    if not key:
+        return None, "还没有填 API Key"
+    if not url.startswith("http"):
+        return None, "模型列表地址不是合法 http(s) 地址"
     try:
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode("utf-8"))
-        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
-        created = {str(x.get("id")): int(x.get("created") or 0)
-                   for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")}
-        return {"ids": ids, "created": created, "endpoint": url} if ids else None
-    except Exception:
-        return None
+        ids, created = [], {}
+        for x in (data.get("data") or []):
+            if isinstance(x, dict) and x.get("id"):
+                mid = str(x["id"])
+                ids.append(mid)
+                created[mid] = int(x.get("created") or 0)
+        return ({"ids": ids, "created": created, "endpoint": url}, None) if ids else (None, "接口返回了空的模型列表")
+    except urllib.error.HTTPError as e:
+        return None, "HTTP %s（可能是 Key 无效或端点不对）" % e.code
+    except Exception as e:
+        return None, "%s: %s" % (type(e).__name__, str(e)[:120])
 
 
 def model_list(config, refresh=False):
-    """返回给界面的可选模型清单；顺序按接口 created 倒序（新的在前）。"""
-    cache = load_json(MODEL_CACHE_FILE, {})
-    if not isinstance(cache, dict):
-        cache = {}
+    """返回当前服务商的可选模型清单；缓存按服务商端点隔离。"""
+    cfg, providers = normalize_providers(config)
+    p = active_provider(cfg, providers)
+    endpoint = str(p.get("models_endpoint") or _models_endpoint(cfg.get("base_url")) or "")
+    all_cache = load_json(MODEL_CACHE_FILE, {})
+    if not isinstance(all_cache, dict):
+        all_cache = {}
+    if all_cache.get("ids"):        # 兼容上一版单服务商缓存结构
+        all_cache = {all_cache.get("endpoint") or endpoint: all_cache}
+    cache = all_cache.get(endpoint) or {}
     age_ok = False
     try:
         age_ok = (datetime.now().timestamp() - float(cache.get("ts") or 0)) < MODEL_CACHE_TTL
     except (ValueError, TypeError):
         pass
-    live = None
-    if refresh or not age_ok or not cache.get("ids"):
-        live = fetch_live_models(config)
+    live, live_err = None, None
+    if (refresh or not age_ok or not cache.get("ids")) and endpoint:
+        live, live_err = fetch_live_models(cfg.get("api_key"), endpoint)
         if live:
-            cache = {"ids": live["ids"], "created": live["created"],
-                     "endpoint": live["endpoint"], "ts": datetime.now().timestamp(),
+            cache = {"ids": live["ids"], "created": live["created"], "endpoint": endpoint,
+                     "ts": datetime.now().timestamp(),
                      "updated_at": datetime.now().isoformat(timespec="seconds")}
-            save_json(MODEL_CACHE_FILE, cache)
+            all_cache[endpoint] = cache
+            save_json(MODEL_CACHE_FILE, all_cache)
     source = "live" if live else ("cache" if cache.get("ids") else "catalog")
-    ids = list(cache.get("ids") or [x[0] for x in MODEL_CATALOG])
-    created = cache.get("created") or {}
-    for extra in list(config.get("custom_models") or []) + [config.get("model", "")]:
+    # 兜底清单只给智谱预设；其他服务商用自己的示例模型，避免 GLM 串到别家下拉里
+    fallback = [x[0] for x in MODEL_CATALOG] if p.get("preset") == "zhipu" else []
+    for extra in ([p.get("sample_model")] if p.get("sample_model") else []) + \
+                 list(cfg.get("custom_models") or []) + [cfg.get("model", "")]:
         extra = str(extra or "").strip()
-        if extra and extra not in ids:
-            ids.append(extra)
+        if extra and extra not in fallback:
+            fallback.append(extra)
+    ids = list(cache.get("ids") or fallback)
+    created = cache.get("created") or {}
     ids.sort(key=lambda x: -int(created.get(x) or 0))
-    current = str(config.get("model") or "")
-    custom = set(str(x) for x in (config.get("custom_models") or []))
+    current = str(cfg.get("model") or "")
+    custom = set(str(x) for x in (cfg.get("custom_models") or []))
     models = []
     for mid in ids:
         info = MODEL_NOTES.get(mid, {})
         models.append({
             "id": mid,
-            "note": info.get("note") or ("自定义模型" if mid in custom else "接口返回的模型，暂无中文说明"),
+            "note": info.get("note") or ("自定义模型" if mid in custom else "该服务商返回的模型，以官方文档为准"),
             "ctx": info.get("ctx") or "以接口文档为准",
-            "current": mid == current,
-            "custom": mid in custom,
+            "current": mid == current, "custom": mid in custom,
             "created": int(created.get(mid) or 0)
         })
     return {"models": models, "model_source": source,
             "model_updated": cache.get("updated_at") or "",
-            "model_endpoint": cache.get("endpoint") or _models_endpoint(config.get("base_url")),
-            "model_count": len(models)}
+            "model_endpoint": endpoint, "model_count": len(models),
+            "model_error": live_err if (refresh and not live and endpoint) else "",
+            "provider_id": p.get("id"), "provider_name": p.get("name"),
+            "provider_preset": p.get("preset", "custom")}
 
 # ============ 工具（Function Calling）============
 
@@ -576,10 +697,13 @@ def sanitize_text(text, extra_secrets=None):
 
 
 def _cfg_secrets():
-    """从配置中取出需要精确脱敏的值（api_key）。"""
+    """从配置中取出需要精确脱敏的值（当前 Key + 所有服务商的 Key）。"""
     cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
-    key = cfg.get("api_key", "")
-    return [key] if key else []
+    keys = [str(cfg.get("api_key") or "")]
+    for p in (cfg.get("providers") or []):
+        if isinstance(p, dict):
+            keys.append(str(p.get("api_key") or ""))
+    return [k for k in keys if k]
 
 
 # ---------- 字段规范化（兼容旧数据） ----------
@@ -1488,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/api/config":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
             key = cfg.get("api_key", "")
             masked = (key[:6] + "••••" + key[-4:]) if len(key) > 10 else ("已填写" if key else "")
             tool_list = []
@@ -1497,8 +1621,10 @@ class Handler(BaseHTTPRequestHandler):
                 desc = fn["description"]
                 kind = "通用兜底" if "通用工具" in desc else ("专用" if "专用工具" in desc else "")
                 tool_list.append({"name": fn["name"], "kind": kind, "description": desc})
-            self._send(200, {"config": cfg, "key_masked": masked, "has_key": bool(key),
-                             "modes": ANSWER_MODES, "tools": tool_list,
+            self._send(200, {"config": public_config(cfg, providers), "key_masked": masked,
+                             "has_key": bool(key), "modes": ANSWER_MODES, "tools": tool_list,
+                             "presets": PROVIDER_PRESETS,
+                             "active_provider_id": cfg.get("active_provider_id"),
                              **model_list(cfg)})
         elif path == "/api/models":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
@@ -1531,11 +1657,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         data = self._body()
         if path == "/api/config":
-            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
             for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt",
                       "session_enabled", "session_rounds"):
                 if k in data:
                     cfg[k] = data[k]
+            # 手填的端点/Key、以及当前选中的模型，同步回当前服务商，避免切换后被覆盖
+            p = active_provider(cfg, providers)
+            if "base_url" in data:
+                p["base_url"] = str(data["base_url"] or "")
+            if "api_key" in data:
+                p["api_key"] = str(data["api_key"] or "")
+            if "model" in data:
+                p["last_model"] = str(data["model"] or "")
             if isinstance(data.get("custom_models"), list):
                 seen, clean = set(), []
                 for x in data["custom_models"]:
@@ -1545,7 +1679,83 @@ class Handler(BaseHTTPRequestHandler):
                         clean.append(s)
                 cfg["custom_models"] = clean
             save_json(CONFIG_FILE, cfg)
-            self._send(200, {"ok": True, "config": cfg, **model_list(cfg)})
+            self._send(200, {"ok": True, "config": public_config(cfg, providers),
+                             "presets": PROVIDER_PRESETS, "active_provider_id": cfg.get("active_provider_id"),
+                             **model_list(cfg)})
+        elif path == "/api/providers":
+            cfg, providers = normalize_providers(load_json(CONFIG_FILE, DEFAULT_CONFIG))
+            action = str(data.get("action") or "")
+            pid = str(data.get("id") or "")
+            if action == "add":
+                preset = str(data.get("preset") or "custom")
+                pre = PRESET_MAP.get(preset, PRESET_MAP["custom"])
+                base = str(data.get("base_url") or pre["base_url"] or "").strip()
+                if not base.startswith("http"):
+                    self._send(200, {"ok": False, "error": "Base URL 必须是 http(s) 开头的完整 chat/completions 地址"})
+                    return
+                new = {"id": uuid.uuid4().hex[:10], "preset": preset,
+                       "name": str(data.get("name") or pre["name"]).strip()[:40],
+                       "base_url": base, "api_key": str(data.get("api_key") or "").strip(),
+                       "models_endpoint": str(data.get("models_endpoint") or pre["models_endpoint"] or "").strip(),
+                       "sample_model": str(data.get("sample_model") or pre["sample_model"] or "").strip(),
+                       "last_model": str(data.get("sample_model") or pre["sample_model"] or "").strip(),
+                       "note": str(data.get("note") or pre["note"])}
+                providers.append(new)
+                cfg["providers"] = providers
+                if data.get("activate"):
+                    cfg, _p = apply_provider(cfg, new["id"], providers)
+                else:
+                    save_json(CONFIG_FILE, cfg)
+                self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
+                                 "active_provider_id": cfg.get("active_provider_id"),
+                                 **model_list(cfg, refresh=bool(data.get("activate")))})
+            elif action == "update":
+                p = next((x for x in providers if x.get("id") == pid), None)
+                if not p:
+                    self._send(200, {"ok": False, "error": "找不到这个服务商"})
+                    return
+                for k in ("name", "base_url", "models_endpoint", "sample_model", "note"):
+                    if k in data:
+                        p[k] = str(data[k] or "").strip()[:200]
+                if data.get("api_key"):
+                    p["api_key"] = str(data["api_key"]).strip()
+                if active_provider(cfg, providers).get("id") == pid:
+                    apply_provider(cfg, pid, providers)
+                else:
+                    save_json(CONFIG_FILE, cfg)
+                self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
+                                 "active_provider_id": cfg.get("active_provider_id"),
+                                 **model_list(cfg)})
+            elif action == "remove":
+                if len(providers) <= 1:
+                    self._send(200, {"ok": False, "error": "至少保留一个服务商"})
+                    return
+                was_active = active_provider(cfg, providers).get("id") == pid
+                providers = [x for x in providers if x.get("id") != pid]
+                cfg["providers"] = providers
+                if was_active:
+                    cfg, _p = apply_provider(cfg, providers[0]["id"], providers)
+                else:
+                    save_json(CONFIG_FILE, cfg)
+                self._send(200, {"ok": True, "providers": public_providers(cfg, providers),
+                                 "active_provider_id": cfg.get("active_provider_id"),
+                                 **model_list(cfg, refresh=was_active)})
+            elif action == "activate":
+                cfg, p = apply_provider(cfg, pid, providers)
+                self._send(200, {"ok": bool(p), "providers": public_providers(cfg, providers),
+                                 "active_provider_id": cfg.get("active_provider_id"),
+                                 **model_list(cfg, refresh=True)})
+            elif action == "test":
+                p = next((x for x in providers if x.get("id") == pid), {})
+                key = str(data.get("api_key") or p.get("api_key") or cfg.get("api_key") or "")
+                url = str(data.get("models_endpoint") or p.get("models_endpoint") or
+                          _models_endpoint(data.get("base_url") or p.get("base_url") or cfg.get("base_url")) or "")
+                live, err = fetch_live_models(key, url)
+                self._send(200, {"ok": bool(live), "error": err or "",
+                                 "endpoint": url, "count": len(live["ids"]) if live else 0,
+                                 "ids": live["ids"][:20] if live else []})
+            else:
+                self._send(200, {"ok": False, "error": "未知服务商操作"})
         elif path == "/api/models":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             self._send(200, {"ok": True, **model_list(cfg, refresh=True)})
@@ -1669,6 +1879,8 @@ class Handler(BaseHTTPRequestHandler):
             out_cfg = dict(cfg)
             if not include_key:
                 out_cfg["api_key"] = ""
+                out_cfg["providers"] = [dict(p, api_key="") for p in (cfg.get("providers") or [])
+                                        if isinstance(p, dict)]
             self._send(200, {"ok": True, "app": "context-agent", "version": 1,
                              "exported_at": datetime.now().isoformat(timespec="seconds"),
                              "key_included": include_key, "config": out_cfg,
@@ -1706,6 +1918,20 @@ class Handler(BaseHTTPRequestHandler):
                           "session_enabled", "session_rounds", "custom_models"):
                     if k in pcfg:
                         cfg[k] = pcfg[k]
+                if isinstance(pcfg.get("providers"), list) and pcfg["providers"]:
+                    old_keys = {p.get("id"): p.get("api_key") for p in (cfg.get("providers") or [])
+                                if isinstance(p, dict)}
+                    incoming_p = []
+                    for p in pcfg["providers"]:
+                        if not isinstance(p, dict):
+                            continue
+                        q = dict(p)
+                        if not q.get("api_key"):       # 不含 Key 的备份不该清掉本机已存的 Key
+                            q["api_key"] = old_keys.get(q.get("id"), "")
+                        incoming_p.append(q)
+                    cfg["providers"] = incoming_p
+                    if pcfg.get("active_provider_id"):
+                        cfg["active_provider_id"] = pcfg["active_provider_id"]
                 if pcfg.get("api_key"):
                     cfg["api_key"] = pcfg["api_key"]
             save_json(CONFIG_FILE, cfg)
