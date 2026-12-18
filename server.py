@@ -20,6 +20,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 MEM_FILE = os.path.join(DATA_DIR, "memories.json")
+SESSION_FILE = os.path.join(DATA_DIR, "session.json")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -29,8 +30,12 @@ DEFAULT_CONFIG = {
     "model": "glm-4.7-flash",
     "temperature": 0.7,
     "budget": 8000,
-    "system_prompt": "参考下方资料（如有）回答问题。"
+    "system_prompt": "参考下方资料（如有）回答问题。",
+    "session_enabled": False,      # 多轮会话历史默认关闭，由用户显式开启
+    "session_rounds": 3            # 带入最近几轮问答
 }
+
+SESSION_MAX_KEEP = 20              # 会话文件最多保留的轮数，实际带入按 session_rounds 截断
 
 # 两种预设回答模式，供前端一键切换
 ANSWER_MODES = {
@@ -602,56 +607,138 @@ def refresh_tokens(memories):
     return memories
 
 
-def assemble(memories, question, config):
-    """按用户勾选组装 messages，返回预览与统计。"""
+def session_state(config):
+    """返回多轮会话历史状态；历史条目按配置轮数截断。"""
+    cfg_rounds = config.get("session_rounds", 3)
+    try:
+        rounds = max(0, min(10, int(cfg_rounds)))
+    except (ValueError, TypeError):
+        rounds = 3
+    items = load_json(SESSION_FILE, [])
+    if not isinstance(items, list):
+        items = []
+    return {
+        "enabled": bool(config.get("session_enabled", False)),
+        "rounds": rounds,
+        "items": items[-rounds:] if rounds else [],
+        "total": len(items)
+    }
+
+
+def session_history(config):
+    """实际要带入 messages 的历史轮次；开关关闭时为空。"""
+    st = session_state(config)
+    return st["items"] if st["enabled"] else []
+
+
+def budget_warning(stats, over):
+    """把降级和超预算情况拼成人话。"""
+    parts = []
+    dg = stats.get("downgraded") or []
+    if dg:
+        saved = sum(int(x.get("saved_tokens") or 0) for x in dg)
+        parts.append("已自动把 %d 条全文临时降级为提要，省下约 %d tok（未改变你的勾选）" % (len(dg), saved))
+    if stats.get("history_rounds"):
+        parts.append("带入 %d 轮会话历史（约 %d tok）" % (stats["history_rounds"], stats.get("history_tokens", 0)))
+    if over:
+        parts.append("仍超出 token 预算，建议取消勾选一些条目")
+    return "；".join(parts)
+
+
+def record_session(question, answer):
+    """记录一轮成功问答，超出上限时淘汰最旧的。"""
+    items = load_json(SESSION_FILE, [])
+    if not isinstance(items, list):
+        items = []
+    items.append({"question": str(question or ""), "answer": str(answer or ""),
+                  "ts": datetime.now().isoformat(timespec="seconds")})
+    save_json(SESSION_FILE, items[-SESSION_MAX_KEEP:])
+    return len(items[-SESSION_MAX_KEEP:])
+
+
+def assemble(memories, question, config, history=None):
+    """按用户勾选组装 messages，返回预览与统计。
+
+    超预算时自动把「用全文」的条目临时降级为提要（只影响本次发送，不改用户勾选），
+    直到回到预算内；history 为显式开启的多轮会话历史。
+    """
     included = [m for m in memories if m.get("include") and not m.get("archived")]
     pinned = [m for m in included if m.get("pin")]
     rest = [m for m in included if not m.get("pin")]
+    history = list(history or [])
 
-    # 常驻项 + 系统提示词 → system
-    sys_parts = [config.get("system_prompt", "")]
-    for m in pinned:
-        sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")), m.get("title", ""), memory_body(m)))
-    system_content = "\n\n".join([p for p in sys_parts if p.strip()])
+    def body(m, forced):
+        """forced 里的条目本次用提要代替全文；没有提要则仍用全文。"""
+        if m["id"] in forced and str(m.get("summary") or "").strip():
+            return m["summary"]
+        return memory_body(m)
 
-    # 其余按层分组
-    group_order = ["knowledge", "history", "note"]
-    ctx_parts = []
-    for layer in group_order:
-        items = [m for m in rest if m.get("layer") == layer]
-        if items:
-            block = "【%s】\n" % LAYER_LABELS[layer]
-            block += "\n".join("- %s：%s" % (m.get("title", "未命名"), memory_body(m)) for m in items)
-            ctx_parts.append(block)
-    context_content = "\n\n".join(ctx_parts)
+    def build(forced):
+        sys_parts = [config.get("system_prompt", "")]
+        for m in pinned:
+            sys_parts.append("【%s·%s】\n%s" % (LAYER_LABELS.get(m.get("layer"), m.get("layer")),
+                                                m.get("title", ""), body(m, forced)))
+        system_content = "\n\n".join([p for p in sys_parts if p.strip()])
+        group_order = ["knowledge", "history", "note"]
+        ctx_parts = []
+        for layer in group_order:
+            items = [m for m in rest if m.get("layer") == layer]
+            if items:
+                block = "【%s】\n" % LAYER_LABELS[layer]
+                block += "\n".join("- %s：%s" % (m.get("title", "未命名"), body(m, forced)) for m in items)
+                ctx_parts.append(block)
+        context_content = "\n\n".join(ctx_parts)
+        full_system = (system_content + "\n\n" + "以下是用户允许你参考的资料：\n" + context_content) if context_content else system_content
+        msgs = [{"role": "system", "content": full_system}]
+        hist_tokens = 0
+        for h in history:
+            msgs.append({"role": "user", "content": str(h.get("question") or "")})
+            msgs.append({"role": "assistant", "content": str(h.get("answer") or "")})
+            hist_tokens += estimate_tokens(str(h.get("question") or "")) + estimate_tokens(str(h.get("answer") or ""))
+        msgs.append({"role": "user", "content": question})
+        st = {
+            "system_tokens": estimate_tokens(full_system),
+            "question_tokens": estimate_tokens(question),
+            "history_tokens": hist_tokens,
+            "history_rounds": len(history),
+            "total_tokens": estimate_tokens(full_system) + estimate_tokens(question) + hist_tokens,
+            "budget": config.get("budget", 8000),
+            "included_count": len(included),
+            "excluded_count": len(memories) - len(included),
+            "included_items": [
+                {"id": m["id"], "title": m.get("title"), "layer": m.get("layer"),
+                 "layer_label": LAYER_LABELS.get(m.get("layer"), m.get("layer")),
+                 "pin": m.get("pin", False), "tokens": m.get("tokens", 0),
+                 "use_summary": bool(m.get("use_summary")) or m["id"] in forced}
+                for m in included
+            ]
+        }
+        return msgs, st
 
-    # 合并进 system（更省 token 且模型更遵守）
-    if context_content:
-        full_system = system_content + "\n\n" + "以下是用户允许你参考的资料：\n" + context_content
-    else:
-        full_system = system_content
-
-    messages = [
-        {"role": "system", "content": full_system},
-        {"role": "user", "content": question}
-    ]
-
-    stats = {
-        "system_tokens": estimate_tokens(full_system),
-        "question_tokens": estimate_tokens(question),
-        "total_tokens": estimate_tokens(full_system) + estimate_tokens(question),
-        "budget": config.get("budget", 8000),
-        "included_count": len(included),
-        "excluded_count": len(memories) - len(included),
-        "included_items": [
-            {"id": m["id"], "title": m.get("title"), "layer": m.get("layer"),
-             "layer_label": LAYER_LABELS.get(m.get("layer"), m.get("layer")),
-             "pin": m.get("pin", False), "tokens": m.get("tokens", 0),
-             "use_summary": bool(m.get("use_summary"))}
-            for m in included
-        ]
-    }
-    over = stats["total_tokens"] > stats["budget"]
+    messages, stats = build(set())
+    stats["original_tokens"] = stats["total_tokens"]
+    downgraded = []
+    budget = stats["budget"]
+    if stats["total_tokens"] > budget:
+        # 只挑「当前用全文且确实有提要、能省下 token」的条目，优先省得多的
+        candidates = []
+        for m in included:
+            if m.get("use_summary") or not str(m.get("summary") or "").strip():
+                continue
+            gain = estimate_tokens(str(m.get("content") or "")) - estimate_tokens(m["summary"])
+            if gain > 0:
+                candidates.append((m, gain))
+        candidates.sort(key=lambda x: -x[1])
+        forced = set()
+        for m, gain in candidates:
+            forced.add(m["id"])
+            messages, stats = build(forced)
+            downgraded.append({"id": m["id"], "title": m.get("title", "未命名"), "saved_tokens": gain})
+            if stats["total_tokens"] <= budget:
+                break
+        stats["original_tokens"] = build(set())[1]["total_tokens"]
+    stats["downgraded"] = downgraded
+    over = stats["total_tokens"] > budget
     return messages, stats, over
 
 
@@ -698,6 +785,81 @@ def call_model(messages, config, tools=None):
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e))}
 
 
+def call_model_stream(messages, config, tools=None, on_delta=None):
+    """流式调用模型：逐块把文本片段交给 on_delta，返回与 call_model 相同的结构。"""
+    api_key = config.get("api_key", "").strip()
+    if not api_key:
+        return {"ok": False, "error": "还没有配置 API Key。请点右上角「设置」填入智谱 API Key。"}
+    payload = {
+        "model": config.get("model", "glm-4.7-flash"),
+        "messages": messages,
+        "temperature": config.get("temperature", 0.7),
+        "stream": True
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    req = urllib.request.Request(
+        config.get("base_url", "https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+        method="POST"
+    )
+    try:
+        parts = []
+        tool_map = {}
+        usage = {}
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(chunk)
+                except (ValueError, TypeError):
+                    continue
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content") or ""
+                if piece:
+                    parts.append(piece)
+                    if on_delta:
+                        try:
+                            on_delta(piece)
+                        except Exception:
+                            pass
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    cur = tool_map.setdefault(idx, {"id": "", "type": "function",
+                                                    "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        cur["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name") and not cur["function"]["name"]:
+                        cur["function"]["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        cur["function"]["arguments"] += fn["arguments"]
+        tool_calls = [tool_map[k] for k in sorted(tool_map)]
+        content = "".join(parts)
+        message = {"role": "assistant", "content": content}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {"ok": True, "message": message, "content": content,
+                "tool_calls": tool_calls, "usage": usage}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        return {"ok": False, "error": "HTTP %s：%s" % (e.code, detail[:500])}
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e))}
+
+
 def _result_usable(result):
     """判断一次工具结果是否算"拿到了有用数据"。"""
     if not isinstance(result, dict):
@@ -710,12 +872,12 @@ def _result_usable(result):
     return True
 
 
-def agent_loop(messages, config, max_rounds=6, on_step=None):
+def agent_loop(messages, config, max_rounds=6, on_step=None, on_delta=None):
     """Function Calling 循环：模型决策 → 执行工具 → 结果回传 → 再决策，直到给出最终回答。
 
-    熔断保护：连续 FAIL_LIMIT 次工具抓取失败后，停止提供工具并强制模型收尾，
-    避免模型无休止地换网址重试把用户卡在"思考中"。
-    on_step(step_dict) 若提供，每步回调一次，可用于实时进度。
+    熔断保护：连续 FAIL_LIMIT 次工具抓取失败后，停止提供工具并强制模型收尾。
+    on_step(step_dict) 用于实时进度；on_delta(text) 用于最终回答的流式逐字输出。
+    工具决策轮仍用非流式（用户不需要看决策过程），只有最终回答轮走流式。
     """
     FAIL_LIMIT = 3
     trace = []
@@ -736,7 +898,10 @@ def agent_loop(messages, config, max_rounds=6, on_step=None):
         rounds = rnd
         # 熔断或最后一轮：不再给工具，逼模型用已有信息给出文本回答
         no_tools = forced_finish or (rnd == max_rounds)
-        resp = call_model(messages, config, tools=(None if no_tools else TOOLS))
+        if no_tools:
+            resp = call_model_stream(messages, config, on_delta=on_delta)
+        else:
+            resp = call_model(messages, config, tools=TOOLS)
         if not resp.get("ok"):
             return {"ok": False, "error": resp.get("error", "调用模型失败"), "trace": trace,
                     "rounds": rounds, "usage": total_usage}
@@ -778,7 +943,7 @@ def agent_loop(messages, config, max_rounds=6, on_step=None):
         # 回到循环顶部，带着工具结果再问模型
 
     # 跑满轮次仍未自然收尾：最后一次不给工具，拿已有信息强制总结
-    last = call_model(messages, config, tools=None)
+    last = call_model_stream(messages, config, on_delta=on_delta)
     if last.get("ok"):
         for k in total_usage:
             total_usage[k] += (last.get("usage") or {}).get(k, 0) or 0
@@ -787,6 +952,48 @@ def agent_loop(messages, config, max_rounds=6, on_step=None):
                 "rounds": rounds, "usage": total_usage, "messages": messages, "forced": True}
     return {"ok": False, "error": last.get("error", "达到最大循环次数仍未得到回答"),
             "trace": trace, "rounds": rounds, "usage": total_usage}
+
+
+def save_qa_memory(question, answer):
+    """把一轮成功问答写回记忆池：全文保留、本地提要、暂时记忆、默认不纳入。
+    同一问题重复提问时合并答案到原条目，返回写入结果。"""
+    mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+    qkey = re.sub(r"\s+", "", str(question or "")).lower()
+    dup = None
+    for m in mems:
+        mm = re.match(r"^问：([\s\S]*?)\n答：", str(m.get("content") or ""))
+        if mm and re.sub(r"\s+", "", mm.group(1)).lower() == qkey:
+            dup = m
+            break
+    if dup:
+        raw = load_json(MEM_FILE, DEFAULT_MEMORIES)
+        target = next((x for x in raw if x.get("id") == dup["id"]), None)
+        merged_text = str(target.get("content") or "") + "\n\n---\n\n答：" + answer
+        clean, hits = sanitize_text(merged_text, _cfg_secrets())
+        target["content"] = clean
+        target["summary"] = extract_summary(question, answer)
+        target["use_summary"] = True
+        target["created"] = datetime.now().isoformat(timespec="seconds")
+        target["archived"] = False
+        target["include"] = False
+        target["lifetime"] = "temporary"
+        normalize_memory(target)
+        refresh_tokens([target])
+        save_json(MEM_FILE, raw)
+        return {"item": target, "sanitized": hits, "merged": True}
+    full_text = "问：" + str(question or "") + "\n答：" + str(answer or "")
+    item, hits = append_memory({
+        "title": "问答：" + _short_title(question),
+        "content": full_text,
+        "summary": extract_summary(question, answer),
+        "use_summary": True,
+        "layer": "history",
+        "include": False,
+        "pin": False,
+        "tags": ["问答"],
+        "lifetime": "temporary"
+    }, default_lifetime="temporary")
+    return {"item": item, "sanitized": hits, "merged": False}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -806,6 +1013,21 @@ class Handler(BaseHTTPRequestHandler):
         if not length:
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def _sse_start(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+    def _sse(self, event, data):
+        chunk = "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
+        self.wfile.write(chunk.encode("utf-8"))
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -829,6 +1051,9 @@ class Handler(BaseHTTPRequestHandler):
                 tool_list.append({"name": fn["name"], "kind": kind, "description": desc})
             self._send(200, {"config": cfg, "key_masked": masked, "has_key": bool(key),
                              "modes": ANSWER_MODES, "tools": tool_list})
+        elif path == "/api/session":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            self._send(200, {"ok": True, **session_state(cfg)})
         elif path == "/api/memories":
             from urllib.parse import parse_qs
             qs = parse_qs(urlparse(self.path).query)
@@ -855,7 +1080,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self._body()
         if path == "/api/config":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
-            for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt"):
+            for k in ("base_url", "api_key", "model", "temperature", "budget", "system_prompt",
+                      "session_enabled", "session_rounds"):
                 if k in data:
                     cfg[k] = data[k]
             save_json(CONFIG_FILE, cfg)
@@ -912,14 +1138,14 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             question = data.get("question", "")
-            messages, stats, over = assemble(mems, question, cfg)
+            messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
             self._send(200, {"ok": True, "messages": messages, "stats": stats, "over_budget": over,
-                             "warning": ("已超出 token 预算，建议取消勾选一些条目" if over else "")})
+                             "warning": budget_warning(stats, over)})
         elif path == "/api/chat":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
             question = data.get("question", "")
-            messages, stats, over = assemble(mems, question, cfg)
+            messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
             use_tools = data.get("use_tools", True)
             if use_tools:
                 result = agent_loop(messages, cfg)
@@ -932,50 +1158,111 @@ class Handler(BaseHTTPRequestHandler):
                 result["messages"] = messages
             result["stats"] = stats
             result["over_budget"] = over
+            result["warning"] = budget_warning(stats, over)
             # 每轮成功问答自动写回记忆池，默认「暂时」且默认不纳入上下文。
             # 只有回答成功且有内容时才写；失败不产生记忆垃圾。
             if result.get("ok") and str(result.get("content") or "").strip():
                 answer = str(result["content"])
-                # 去重：同一问题（忽略空白/大小写）再次提问时合并到原条目，不无限堆新卡片
-                qkey = re.sub(r"\s+", "", question).lower()
-                dup = None
-                for m in mems:
-                    mm = re.match(r"^问：([\s\S]*?)\n答：", str(m.get("content") or ""))
-                    if mm and re.sub(r"\s+", "", mm.group(1)).lower() == qkey:
-                        dup = m
-                        break
-                if dup:
-                    raw = load_json(MEM_FILE, DEFAULT_MEMORIES)
-                    target = next((x for x in raw if x.get("id") == dup["id"]), None)
-                    merged_text = str(target.get("content") or "") + "\n\n---\n\n答：" + answer
-                    clean, hits = sanitize_text(merged_text, _cfg_secrets())
-                    target["content"] = clean
-                    target["summary"] = extract_summary(question, answer)
-                    target["use_summary"] = True
-                    target["created"] = datetime.now().isoformat(timespec="seconds")
-                    target["archived"] = False
-                    target["include"] = False
-                    target["lifetime"] = "temporary"
-                    normalize_memory(target)
-                    refresh_tokens([target])
-                    save_json(MEM_FILE, raw)
-                    item, merged = target, True
-                else:
-                    full_text = "问：" + question + "\n答：" + answer
-                    item, hits = append_memory({
-                        "title": "问答：" + _short_title(question),
-                        "content": full_text,                   # 原文完整保存
-                        "summary": extract_summary(question, answer),
-                        "use_summary": True,                    # 默认用提要进上下文，用户可改
-                        "layer": "history",
-                        "include": False,
-                        "pin": False,
-                        "tags": ["问答"],
-                        "lifetime": "temporary"
-                    }, default_lifetime="temporary")
-                    merged = False
-                result["saved"] = {"item": item, "sanitized": hits, "merged": merged}
+                result["saved"] = save_qa_memory(question, answer)
+                record_session(question, answer)
             self._send(200, result)
+        elif path == "/api/chat/stream":
+            # SSE 流式回答：meta → step/delta* → done/error
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            question = str(data.get("question", "") or "")
+            use_tools = bool(data.get("use_tools", True))
+            messages, stats, over = assemble(mems, question, cfg, session_history(cfg))
+            self._sse_start()
+            self._sse("meta", {"ok": True, "stats": stats, "over_budget": over,
+                               "warning": budget_warning(stats, over), "tools_enabled": use_tools})
+
+            def on_step(step):
+                self._sse("step", step)
+
+            def on_delta(piece):
+                self._sse("delta", {"text": piece})
+
+            try:
+                if use_tools:
+                    result = agent_loop(messages, cfg, on_step=on_step, on_delta=on_delta)
+                else:
+                    result = call_model_stream(messages, cfg, on_delta=on_delta)
+                    result.setdefault("rounds", 1)
+                done = {"ok": bool(result.get("ok")), "rounds": result.get("rounds", 1),
+                        "usage": result.get("usage", {}), "forced": bool(result.get("forced")),
+                        "error": result.get("error", ""), "content": result.get("content", "")}
+                if result.get("ok") and str(result.get("content") or "").strip():
+                    done["saved"] = save_qa_memory(question, str(result["content"]))
+                    record_session(question, str(result["content"]))
+                self._sse("done", done)
+            except Exception as e:
+                self._sse("error", {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e))})
+            return
+        elif path == "/api/export":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            include_key = bool(data.get("include_key", False))
+            out_cfg = dict(cfg)
+            if not include_key:
+                out_cfg["api_key"] = ""
+            self._send(200, {"ok": True, "app": "context-agent", "version": 1,
+                             "exported_at": datetime.now().isoformat(timespec="seconds"),
+                             "key_included": include_key, "config": out_cfg,
+                             "memories": mems, "session": load_json(SESSION_FILE, [])})
+        elif path == "/api/import":
+            payload = data.get("payload") or {}
+            mode = data.get("mode", "merge")
+            if not isinstance(payload, dict) or not isinstance(payload.get("memories"), list):
+                self._send(400, {"ok": False, "error": "备份文件格式不对：缺少 memories 数组"})
+                return
+            secrets = _cfg_secrets()
+            incoming = []
+            for m in payload["memories"]:
+                if not isinstance(m, dict):
+                    continue
+                item = dict(m)
+                item.setdefault("id", uuid.uuid4().hex[:12])
+                item["content"], _ = sanitize_text(str(item.get("content") or ""), secrets)
+                if item.get("summary"):
+                    item["summary"], _ = sanitize_text(str(item["summary"]), secrets)
+                normalize_memory(item)
+                refresh_tokens([item])
+                incoming.append(item)
+            current = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            if mode == "replace":
+                merged = incoming
+            else:
+                ids = {m["id"] for m in incoming}
+                merged = [m for m in current if m["id"] not in ids] + incoming
+            save_json(MEM_FILE, merged)
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            pcfg = payload.get("config") or {}
+            if isinstance(pcfg, dict):
+                for k in ("base_url", "model", "temperature", "budget", "system_prompt",
+                          "session_enabled", "session_rounds"):
+                    if k in pcfg:
+                        cfg[k] = pcfg[k]
+                if pcfg.get("api_key"):
+                    cfg["api_key"] = pcfg["api_key"]
+            save_json(CONFIG_FILE, cfg)
+            if isinstance(payload.get("session"), list):
+                save_json(SESSION_FILE, payload["session"][-SESSION_MAX_KEEP:])
+            self._send(200, {"ok": True, "mode": mode, "imported": len(incoming),
+                             "total": len(merged), "stats": pool_stats(merged)})
+        elif path == "/api/session":
+            cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+            if "enabled" in data:
+                cfg["session_enabled"] = bool(data["enabled"])
+            if "rounds" in data:
+                try:
+                    cfg["session_rounds"] = max(0, min(10, int(data["rounds"])))
+                except (ValueError, TypeError):
+                    pass
+            if data.get("clear"):
+                save_json(SESSION_FILE, [])
+            save_json(CONFIG_FILE, cfg)
+            self._send(200, {"ok": True, **session_state(cfg)})
         elif path == "/api/commit":
             # 兼容旧调用：把一轮问答写回记忆池（默认暂时）
             raw = str(data.get("content") or "")
@@ -1068,7 +1355,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urlparse(self.path).path
-        if path.startswith("/api/memories/"):
+        if path == "/api/session":
+            save_json(SESSION_FILE, [])
+            self._send(200, {"ok": True, "items": [], "total": 0})
+        elif path.startswith("/api/memories/"):
             mid = path.rsplit("/", 1)[-1]
             mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
             mems = [m for m in mems if m["id"] != mid]

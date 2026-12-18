@@ -7,6 +7,9 @@ _check.js
 _mdtest.js
 _gen_test.py
 
+# 运行时会话历史（含对话内容，通过「导出备份」单独保存）
+data/session.json
+
 # 系统文件
 .DS_Store
 Thumbs.db

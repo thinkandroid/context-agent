@@ -162,6 +162,10 @@
   .pmsg .h.role-user{color:#0b7285}
   .pmsg .c{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word;padding:10px;max-height:230px;overflow:auto;color:#374151}
   .hint{font-size:12px;color:var(--muted);padding:0 16px 14px}
+  .sess-item{border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:8px;font-size:12px}
+  .sess-item .q{color:var(--brand);margin-bottom:4px}
+  .sess-item .a{color:var(--ink);white-space:pre-wrap;word-break:break-word;max-height:120px;overflow:auto}
+  .sess-item .ts{font-size:11px;color:var(--muted);margin-top:5px}
   /* modal */
   .mask{position:fixed;inset:0;background:rgba(20,24,40,.35);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
   .mask.show{display:flex}
@@ -185,6 +189,9 @@
   <span class="sub">用户可控 Context Agent · 原型</span>
   <span class="spacer"></span>
   <span class="badge" id="keyBadge">未配置 Key</span>
+  <button class="btn" onclick="openExport()">导出备份</button>
+  <button class="btn" onclick="document.getElementById('importFile').click()">导入备份</button>
+  <input type="file" id="importFile" accept=".json,application/json" style="display:none" onchange="onImportFile(this)">
   <button class="btn" onclick="openSettings()">⚙ 设置</button>
 </div>
 
@@ -248,6 +255,20 @@
       <div class="tools-row">
         <label class="sw"><input type="checkbox" id="useTools" checked><span class="track"></span></label>
         <span id="toolsLabel">启用工具</span>
+        <span class="spacer" style="flex:1"></span>
+        <label class="sw"><input type="checkbox" id="streamOut" checked><span class="track"></span></label>
+        <span>流式输出</span>
+      </div>
+      <div class="tools-row">
+        <label class="sw"><input type="checkbox" id="sessionOn" onchange="toggleSession(this.checked)"><span class="track"></span></label>
+        <span>多轮会话</span>
+        <select id="sessionRounds" onchange="setSessionRounds(this.value)" style="width:auto;padding:4px 6px;font-size:12px">
+          <option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option>
+          <option value="5">5 轮</option><option value="8">8 轮</option>
+        </select>
+        <span id="sessionInfo" style="color:var(--muted)">默认关闭，开启后带入最近问答</span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn ghost sm" onclick="openSession()">查看 / 清空</button>
       </div>
       <div class="actions">
         <button class="btn" onclick="doPreview()">① 预览组装</button>
@@ -347,6 +368,21 @@
       <span class="spacer"></span>
       <button class="btn" onclick="closeEdit()">取消</button>
       <button class="btn primary" onclick="saveEdit()">保存</button>
+    </div>
+  </div>
+</div>
+<!-- 会话历史弹窗 -->
+<div class="mask" id="sessionMask">
+  <div class="modal">
+    <h3>多轮会话历史</h3>
+    <div class="body">
+      <div class="keyline" id="sessionTip"></div>
+      <div id="sessionList" style="max-height:50vh;overflow:auto"></div>
+    </div>
+    <div class="foot">
+      <button class="btn danger" onclick="clearSession()">清空历史</button>
+      <span class="spacer"></span>
+      <button class="btn" onclick="document.getElementById('sessionMask').classList.remove('show')">关闭</button>
     </div>
   </div>
 </div>
@@ -648,9 +684,10 @@ async function toggleInc(id,v){ await api('/api/memories/'+id, jopts('PUT',{incl
 async function togglePin(id){ const m=MEM.find(x=>x.id===id); await api('/api/memories/'+id, jopts('PUT',{pin:!m.pin})); await loadMem(); refreshPreview(); }
 /* ---- 删除确认弹窗（替代原生 confirm，避免 iframe 拦截） ---- */
 let PENDING = null;   // {kind:'delete'|'batch', id?, action?, text}
-function openConfirm(title, text, okText, pending){
+function openConfirm(title, text, okText, pending, html){
   document.getElementById('confirmTitle').textContent = title;
-  document.getElementById('confirmBody').textContent = text;
+  if(html) document.getElementById('confirmBody').innerHTML = html;
+  else document.getElementById('confirmBody').textContent = text;
   document.getElementById('confirmOk').textContent = okText;
   PENDING = pending;
   document.getElementById('confirmMask').classList.add('show');
@@ -666,6 +703,23 @@ async function doConfirm(){
   closeConfirm();
   if(p.kind==='delete'){
     await api('/api/memories/'+p.id,{method:'DELETE'});
+  } else if(p.kind==='session_clear'){
+    await api('/api/session',{method:'DELETE'});
+    await loadSession(); refreshPreview();
+    document.getElementById('sessionMask').classList.remove('show');
+    return;
+  } else if(p.kind==='export'){
+    await doExport(!!(document.getElementById('expKey')||{}).checked);
+    return;
+  } else if(p.kind==='import'){
+    const sel = document.getElementById('importMode');
+    const d = await api('/api/import', jopts('POST',{mode:(sel?sel.value:'merge'), payload:IMPORT_PAYLOAD}));
+    if(!d.ok){ showErr(d.error||'导入失败'); return; }
+    IMPORT_PAYLOAD = null;
+    const note = document.getElementById('saveNote');
+    note.style.display='block';
+    note.textContent = '导入完成（'+d.mode+'）：写入 '+d.imported+' 条，当前共 '+d.total+' 条。';
+    await loadConfig(); await loadSession();
   } else if(p.kind==='batch'){
     const d = await api('/api/memories/batch', jopts('POST',{action:p.action,ids:p.ids||[]}));
     if(!d.ok){ showErr(d.error||'批量操作失败'); return; }
@@ -778,7 +832,10 @@ function renderPreview(d){
   const p = document.getElementById('preview');
   p.innerHTML = '';
   d.messages.forEach((m,i)=>{
-    const role = m.role==='system'?'system 消息（指令+已纳入记忆）':'user 消息（你的问题）';
+    const isLastUser = (m.role==='user' && i===d.messages.length-1);
+    const role = m.role==='system' ? 'system 消息（指令+已纳入记忆）'
+      : m.role==='assistant' ? 'assistant 消息（历史回答）'
+      : isLastUser ? 'user 消息（你的问题）' : 'user 消息（历史提问）';
     const div = document.createElement('div');
     div.className='pmsg';
     div.innerHTML = `<div class="h role-${m.role}"><span>${i+1}. ${role}</span><span>~${m.content.length} 字</span></div><div class="c">${esc(m.content)}</div>`;
@@ -890,6 +947,7 @@ async function doChat(){
   const q = document.getElementById('question').value.trim();
   if(!q){ alert('请先输入问题'); return; }
   const useTools = document.getElementById('useTools').checked;
+  if(document.getElementById('streamOut').checked){ return doChatStream(q, useTools); }
   const ans = document.getElementById('answer');
   document.getElementById('traceBox').innerHTML='';
   const btn = document.getElementById('chatBtn');
@@ -913,7 +971,12 @@ async function doChat(){
   clearInterval(waitTicker);
   if(btn) btn.disabled = false;
   ans.className='answer';
-  renderPreview(d);
+  applyChatResult(d, q);
+}
+async function applyChatResult(d, q){
+  const ans = document.getElementById('answer');
+  ans.className='answer';
+  if(d.messages) renderPreview(d);
   renderTrace(d.trace);
   if(!d.ok){ ans.className='answer empty'; ans.textContent='（未获得回答）'; showErr(d.error||'调用失败'); return; }
   ans.innerHTML = mdRender(d.content);
@@ -981,8 +1044,161 @@ async function saveSettings(){
   closeSettings(); await loadConfig(); refreshPreview();
 }
 
+/* ---- 多轮会话历史（显式开关，默认关闭） ---- */
+let SESSION = null;
+async function loadSession(){
+  const d = await api('/api/session');
+  SESSION = d;
+  const on = document.getElementById('sessionOn'), sel = document.getElementById('sessionRounds');
+  if(on) on.checked = !!d.enabled;
+  if(sel) sel.value = String(d.rounds);
+  const info = document.getElementById('sessionInfo');
+  if(info) info.textContent = d.enabled
+    ? '已开启 · 带入 '+d.items.length+' 轮（已记录 '+d.total+' 轮）'
+    : '默认关闭，不占 context';
+}
+async function toggleSession(v){
+  await api('/api/session', jopts('POST',{enabled:v}));
+  await loadSession(); refreshPreview();
+}
+async function setSessionRounds(v){
+  await api('/api/session', jopts('POST',{rounds:Number(v)}));
+  await loadSession(); refreshPreview();
+}
+function openSession(){
+  const d = SESSION || {enabled:false,rounds:3,items:[],total:0};
+  document.getElementById('sessionTip').textContent = d.enabled
+    ? '已开启：最近 '+d.items.length+' 轮作为 user/assistant 消息进入 context，可在右侧预览逐条查看。'
+    : '当前关闭：历史问答仍然记录，但不会带入 context。打开提问区的开关即可启用。';
+  document.getElementById('sessionList').innerHTML = d.items.length
+    ? d.items.slice().reverse().map(h=>
+        '<div class="sess-item"><div class="q">问：'+esc(h.question||'')+'</div>'+
+        '<div class="a">答：'+esc(h.answer||'')+'</div>'+
+        '<div class="ts">'+esc(h.ts||'')+'</div></div>').join('')
+    : '<div class="rec-empty">暂无会话记录。</div>';
+  document.getElementById('sessionMask').classList.add('show');
+}
+function clearSession(){
+  openConfirm('清空会话历史','将清空全部会话历史记录（不影响记忆池里的条目）。','确认清空',{kind:'session_clear'});
+}
+
+/* ---- 导入 / 导出备份 ---- */
+let IMPORT_PAYLOAD = null;
+function openExport(){
+  openConfirm('导出备份','','下载备份',{kind:'export'},
+    '<div style="color:var(--muted);font-size:12px;line-height:1.6">导出全部记忆、设置与会话历史为 JSON 文件。<br>'+
+    '<label style="display:flex;gap:6px;align-items:center;margin-top:9px"><input type="checkbox" id="expKey"> '+
+    '包含 API Key（明文写入文件，请妥善保管）</label></div>');
+}
+async function doExport(includeKey){
+  const d = await api('/api/export', jopts('POST',{include_key:!!includeKey}));
+  if(!d.ok){ showErr(d.error||'导出失败'); return; }
+  const blob = new Blob([JSON.stringify(d,null,2)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'context-agent-backup-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  const note = document.getElementById('saveNote');
+  note.style.display='block';
+  note.textContent = '已导出 '+d.memories.length+' 条记忆、配置与会话历史'+
+    (includeKey?'（含 API Key，请妥善保管文件）':'（不含 API Key，导入后需在「设置」里重填）')+'。';
+}
+function onImportFile(input){
+  const f = input.files && input.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = ()=>{
+    try{ IMPORT_PAYLOAD = JSON.parse(reader.result); }
+    catch(e){ showErr('备份文件不是合法 JSON：'+e.message); input.value=''; return; }
+    input.value='';
+    const n = (IMPORT_PAYLOAD.memories||[]).length;
+    openConfirm('导入备份','','确认导入',{kind:'import'},
+      '<div style="color:var(--muted);font-size:12px;line-height:1.6">文件含 '+n+' 条记忆。<br>'+
+      '<label style="display:block;margin-top:9px">导入方式'+
+      '<select id="importMode" style="width:100%;padding:6px;margin-top:4px;color:var(--ink)">'+
+      '<option value="merge">合并（同 id 覆盖，保留现有其它条目）</option>'+
+      '<option value="replace">覆盖（清空现有记忆，只留备份内容）</option></select></label>'+
+      '<div style="margin-top:8px">导入内容会脱敏；备份中的 API Key 若非空会写回配置。</div></div>');
+  };
+  reader.readAsText(f);
+}
+
+/* ---- SSE 流式回答 ---- */
+async function doChatStream(q, useTools){
+  const ans = document.getElementById('answer');
+  const btn = document.getElementById('chatBtn');
+  document.getElementById('traceBox').innerHTML='';
+  if(btn) btn.disabled=true;
+  let sec=0, full='', steps=[], meta=null, done=null;
+  ans.className='answer busy';
+  ans.textContent = useTools ? '准备中…（复合问题会多轮调用工具，请稍候）' : '思考中…';
+  clearInterval(waitTicker);
+  waitTicker = setInterval(()=>{
+    sec++;
+    if(!full && document.getElementById('answer').classList.contains('busy')){
+      let m = '模型工作中 · 已等待 '+sec+' 秒';
+      if(sec>20) m+='（问题较复杂，可能正在多轮查询）';
+      if(sec>60) m+=' · 若长时间无响应可简化问题重试';
+      document.getElementById('answer').textContent = m;
+    }
+  },1000);
+  const ctl = new AbortController();
+  const timer = setTimeout(()=>ctl.abort(), 300000);
+  try{
+    const r = await fetch('/api/chat/stream', {...jopts('POST',{question:q,use_tools:useTools}), signal:ctl.signal});
+    if(!r.ok || !r.body) throw new Error('HTTP '+r.status);
+    const reader = r.body.getReader(), dec = new TextDecoder('utf-8');
+    let buf = '';
+    while(true){
+      const {value, done:fin} = await reader.read();
+      if(fin) break;
+      buf += dec.decode(value,{stream:true});
+      let idx;
+      while((idx = buf.indexOf('\n\n'))>=0){
+        const block = buf.slice(0,idx); buf = buf.slice(idx+2);
+        let ev='message', data='';
+        block.split('\n').forEach(l=>{
+          if(l.startsWith('event:')) ev = l.slice(6).trim();
+          else if(l.startsWith('data:')) data += l.slice(5).trim();
+        });
+        if(!data) continue;
+        let o; try{ o = JSON.parse(data); }catch(e){ continue; }
+        if(ev==='meta'){ meta=o; }
+        else if(ev==='step'){ steps.push(o); renderTrace(steps); }
+        else if(ev==='delta'){
+          full += o.text||'';
+          ans.className='answer';
+          ans.textContent = full;
+        }
+        else if(ev==='done'){ done=o; }
+        else if(ev==='error'){ done={ok:false,error:o.error}; }
+      }
+    }
+  }catch(e){
+    clearInterval(waitTicker); clearTimeout(timer);
+    if(btn) btn.disabled=false;
+    ans.className='answer';
+    if(!full) showErr(e.name==='AbortError' ? '请求超时（超过 300 秒）' : ('流式请求失败：'+e.message));
+  }
+  clearInterval(waitTicker); clearTimeout(timer);
+  if(btn) btn.disabled=false;
+  if(!done && !full){ ans.className='answer empty'; ans.textContent='（未获得回答）'; return; }
+  await doPreview();
+  await applyChatResult({
+    ok: done ? !!done.ok : true,
+    content: full || (done&&done.content) || '',
+    error: done&&done.error, trace: steps,
+    rounds: done&&done.rounds, usage: done&&done.usage,
+    forced: done&&done.forced, saved: done&&done.saved,
+    stats: meta&&meta.stats, over_budget: meta&&meta.over_budget
+  }, q);
+  if(!done) document.getElementById('saveNote').textContent += '（连接提前结束，本轮未写入记忆池）';
+}
+
 (async function init(){
   await loadConfig();
+  await loadSession();
   await loadMem();
   await refreshPreview();
 })();
