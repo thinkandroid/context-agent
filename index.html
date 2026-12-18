@@ -273,8 +273,12 @@
       <label>内容（全文，可任意修改）</label>
       <textarea id="eContent" rows="5"></textarea>
       <label>内容提要（可自己改写；勾选后用提要代替全文进入上下文）</label>
-      <textarea id="eSummary" rows="3"></textarea>
-      <label class="chkline"><input type="checkbox" id="eUseSummary"> 用提要进入上下文（不勾则用全文）</label>
+      <textarea id="eSummary" rows="3" placeholder="留空表示没有提要；可点下面按钮生成，也可自己写"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button type="button" class="btn sm" onclick="fillLocalSummary()">本地生成提要（免费）</button>
+        <button type="button" class="btn sm" onclick="aiSummaryInEdit(this)">AI 生成提要（调用模型）</button>
+      </div>
+      <label class="chkline"><input type="checkbox" id="eUseSummary" onchange="onEditUseSummary(this.checked)"> 用提要进入上下文（不勾则用全文）</label>
       <label>层级</label>
       <select id="eLayer">
         <option value="system">常驻指令</option>
@@ -563,6 +567,35 @@ function editMem(id){
   document.getElementById('editMask').classList.add('show');
 }
 function closeEdit(){ document.getElementById('editMask').classList.remove('show'); EDIT_ID=null; }
+async function fillLocalSummary(){
+  const content = document.getElementById('eContent').value.trim();
+  if(!content){ showErr('请先填写内容'); return; }
+  const d = await api('/api/local_summary', jopts('POST',{content}));
+  if(!d.ok){ showErr(d.error||'生成提要失败'); return; }
+  document.getElementById('eSummary').value = d.summary;
+  document.getElementById('eUseSummary').checked = true;
+}
+async function onEditUseSummary(v){
+  // 勾选了「用提要」但还没提要时，先本地生成一份，避免勾了个空开关
+  if(v && !document.getElementById('eSummary').value.trim()) await fillLocalSummary();
+}
+async function aiSummaryInEdit(btn){
+  if(!EDIT_ID){ showErr('请先打开一条记忆'); return; }
+  if(btn){ btn.disabled=true; btn.textContent='生成中…'; }
+  try{
+    const d = await api('/api/summarize', jopts('POST',{id:EDIT_ID}), 180000);
+    if(!d.ok){ showErr(d.error||'生成提要失败'); return; }
+    document.getElementById('eSummary').value = d.item.summary||'';
+    document.getElementById('eUseSummary').checked = true;
+    clearErr();
+    const note = document.getElementById('saveNote');
+    note.style.display='block';
+    note.textContent = 'AI 提要已生成并填入编辑框，记得点「保存」。本次额外请求消耗 '+
+      ((d.usage&&d.usage.total_tokens)||0)+' tokens。';
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent='AI 生成提要（调用模型）'; }
+  }
+}
 async function saveEdit(){
   if(!EDIT_ID) return;
   const title = document.getElementById('eTitle').value.trim();

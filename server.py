@@ -444,7 +444,12 @@ def extract_summary(question, answer, limit=SUMMARY_MAX_CHARS):
     else:
         sents = [s.strip() for s in re.split(r"(?<=[。！？!?；;])\s*|\n+", a) if s.strip()]
         body = " ".join(sents)
-    text = ("问：" + q + "\n要点：" + body) if body else ("问：" + q)
+    parts = []
+    if q:
+        parts.append("问：" + q)
+    if body:
+        parts.append("要点：" + body)
+    text = "\n".join(parts) if parts else a[:limit]
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
@@ -786,15 +791,25 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, result)
         elif path == "/api/commit":
             # 兼容旧调用：把一轮问答写回记忆池（默认暂时）
+            raw = str(data.get("content") or "")
+            qa = re.match(r"^问：([\s\S]*?)\n答：([\s\S]*)$", raw)
             item, hits = append_memory({
                 "title": data.get("title", "问答记录"),
-                "content": data.get("content", ""),
+                "content": raw,
+                "summary": extract_summary(qa.group(1), qa.group(2)) if qa else extract_summary("", raw),
+                "use_summary": True,
                 "layer": "history",
                 "include": False,
                 "tags": data.get("tags", ["问答"]),
                 "lifetime": data.get("lifetime", "temporary")
             }, default_lifetime="temporary")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
+        elif path == "/api/local_summary":
+            # 本地抽取式提要：不调用模型、不写文件，供编辑弹窗即时填充
+            content = str(data.get("content") or "")
+            qa = re.match(r"^问：([\s\S]*?)\n答：([\s\S]*)$", content)
+            summary = extract_summary(qa.group(1), qa.group(2)) if qa else extract_summary("", content)
+            self._send(200, {"ok": True, "summary": summary})
         elif path == "/api/summarize":
             # 可选：调用模型生成提要（用用户自己的 key，会额外消耗一次请求）
             mid = str(data.get("id", ""))
