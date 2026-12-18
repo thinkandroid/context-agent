@@ -56,9 +56,23 @@
   .life.permanent{background:#eef0ff;color:var(--brand)}
   .life.temporary{background:#fdf1e3;color:#b45309}
   .mem.expired{opacity:.5;border-style:dashed}
+  .mem.archived{opacity:.65;border-style:dashed;background:#f7f7fa}
   @keyframes flashNew{0%{background:#fff3c4;border-color:var(--warn)}100%{background:#fff;border-color:var(--line)}}
   .mem.flash{animation:flashNew 1.6s ease-out}
   .expired-flag{font-size:10px;color:#b45309}
+  .poolbar{border-bottom:1px solid var(--line);background:#fafbfc}
+  .poolstats{display:flex;flex-wrap:wrap;gap:4px 10px;padding:8px 11px 6px;font-size:11px;color:var(--muted)}
+  .poolstats b{color:var(--ink);font-family:var(--mono)}
+  .searchrow{display:flex;gap:6px;padding:0 10px 6px}
+  .searchrow input{flex:1;min-width:0;border:1px solid var(--line);border-radius:7px;padding:6px 8px;font-size:12px;font-family:inherit;color:var(--ink);background:#fff}
+  .searchrow input:focus{outline:none;border-color:var(--brand)}
+  .searchrow select{border:1px solid var(--line);border-radius:7px;padding:6px 4px;font-size:11px;font-family:inherit;color:var(--muted);background:#fff}
+  .viewbar{display:flex;flex-wrap:wrap;gap:4px;padding:0 10px 6px}
+  .viewbar .vchip{font-size:11px;padding:3px 8px;border-radius:11px;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
+  .viewbar .vchip:hover{border-color:var(--brand)}
+  .viewbar .vchip.active{background:var(--brand);color:#fff;border-color:var(--brand)}
+  .batchbar{display:flex;gap:6px;padding:0 10px 8px}
+  .pager{display:flex;align-items:center;justify-content:center;gap:8px;padding:9px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
   .filterbar{display:flex;flex-wrap:wrap;gap:5px;padding:8px 10px 2px}
   .filterbar .chip{font-size:11px;padding:3px 8px;border-radius:12px;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer}
   .filterbar .chip:hover{border-color:var(--brand)}
@@ -88,6 +102,14 @@
   .actions{display:flex;gap:8px;margin-top:10px}
   .tools-row{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--muted)}
   .tools-row b{color:var(--brand);font-family:var(--mono)}
+  .recbox{margin-top:10px;border:1px solid #c9c6ff;border-radius:10px;overflow:hidden;background:var(--brand-soft)}
+  .rec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;font-size:11.5px;color:var(--brand);border-bottom:1px solid #c9c6ff}
+  .rec-item{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #dcd9ff;font-size:12px}
+  .rec-item:last-child{border-bottom:none}
+  .rec-item .rec-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rec-score{font-family:var(--mono);font-size:11px;color:var(--brand);flex:none}
+  .rec-item input{accent-color:var(--brand)}
+  .rec-empty{padding:8px 10px;font-size:11.5px;color:var(--muted)}
   .trace{margin-top:12px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
   .trace .th{font-size:11px;padding:6px 10px;background:#f7f8fa;border-bottom:1px solid var(--line);color:var(--muted)}
   .trace .step{padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;display:flex;gap:8px;align-items:flex-start}
@@ -169,9 +191,26 @@
 <div class="wrap">
   <!-- 左：记忆池 -->
   <section class="col">
-    <h2>记忆池 <span class="n" id="memCount">0</span> <span class="spacer"></span> <span style="font-weight:400">勾选=进入上下文</span></h2>
-    <div class="filterbar" id="filterBar"></div>
+    <h2>记忆池工作台 <span class="n" id="memCount">0</span> <span class="spacer"></span> <span style="font-weight:400">勾选=进入上下文</span></h2>
+    <div class="poolbar">
+      <div class="poolstats" id="poolStats"></div>
+      <div class="searchrow">
+        <input type="text" id="memSearch" placeholder="搜索标题 / 内容 / 提要 / 标签…" oninput="onSearch(this.value)">
+        <select id="memSort" onchange="onSort(this.value)" title="排序">
+          <option value="recent">最近</option>
+          <option value="tokens">Token 多</option>
+          <option value="title">标题</option>
+        </select>
+      </div>
+      <div class="viewbar" id="viewBar"></div>
+      <div class="filterbar" id="filterBar"></div>
+      <div class="batchbar">
+        <button class="btn sm" onclick="batchArchiveExpired()">归档已过期</button>
+        <button class="btn sm" onclick="askDeleteExpired()">删除已过期</button>
+      </div>
+    </div>
     <div class="mem-list" id="memList"></div>
+    <div class="pager" id="pager"></div>
     <div class="addform">
       <span class="mini-label">新增一条记忆</span>
       <input type="text" id="nTitle" placeholder="标题，例如：我的写作偏好">
@@ -199,7 +238,13 @@
   <section class="col chat-q">
     <h2>提问 <span class="spacer"></span> <span style="font-weight:400">先预览，再决定发不发</span></h2>
     <div class="pad">
-      <textarea id="question" placeholder="输入你的问题……例如：明天北京天气怎么样？"></textarea>
+      <textarea id="question" placeholder="输入你的问题……例如：明天北京天气怎么样？" oninput="onQuestionInput()"></textarea>
+      <div class="recbox" id="recBox" style="display:none">
+        <div class="rec-head"><span>相关记忆候选（本地检索，不花钱）</span>
+          <span><button class="btn sm" onclick="adoptRecs()">一键采用前 5 条</button> <button class="btn ghost sm" onclick="clearRecs()">清空勾选</button></span>
+        </div>
+        <div id="recList"></div>
+      </div>
       <div class="tools-row">
         <label class="sw"><input type="checkbox" id="useTools" checked><span class="track"></span></label>
         <span id="toolsLabel">启用工具</span>
@@ -312,7 +357,7 @@
     <div class="body" id="confirmBody" style="color:var(--muted)"></div>
     <div class="foot">
       <button class="btn" onclick="closeConfirm()">取消</button>
-      <button class="btn danger" onclick="doConfirm()">确认删除</button>
+      <button class="btn danger" id="confirmOk" onclick="doConfirm()">确认删除</button>
     </div>
   </div>
 </div>
@@ -321,6 +366,11 @@
 const LAYER = {system:'常驻指令',knowledge:'项目知识',history:'历史会话',note:'临时笔记'};
 let CONFIG = null, MEM = [], LAST = null, MODES = {};
 let ALL_TAGS = [], ACTIVE_TAG = null, GROUP_BY_TAG = false, TEMP_TTL = 30;
+let VIEW = 'all', SORT = 'recent', SEARCH = '', PAGE = 1, PAGE_SIZE = 30, STATS = null;
+let RECS = [], REC_Q = '', REC_TIMER = null;
+const VIEWS = [
+  ['all','全部'],['included','已纳入'],['excluded','未纳入'],['expired','已过期'],['archived','已归档']
+];
 
 async function api(path, opts={}, timeoutMs=180000){
   const ctl = new AbortController();
@@ -353,13 +403,45 @@ async function loadConfig(){
   }
 }
 async function loadMem(){
-  const d = await api('/api/memories');
-  MEM = d.memories;
+  const qs = new URLSearchParams({q:SEARCH, view:VIEW, sort:SORT});
+  const d = await api('/api/memories?'+qs.toString());
+  MEM = d.memories || [];
   ALL_TAGS = d.all_tags || [];
   TEMP_TTL = d.temp_ttl_days || 30;
-  renderFilter();
-  renderMem();
+  STATS = d.stats || null;
+  renderPoolStats(); renderViewBar(); renderFilter(); renderMem(); renderPager();
 }
+function renderPoolStats(){
+  if(!STATS) return;
+  const s = STATS;
+  document.getElementById('poolStats').innerHTML =
+    '共 <b>'+s.total+'</b> 条 · 活跃 <b>'+s.active+'</b> · 纳入 <b>'+s.included+'</b>'+
+    ' · 过期 <b>'+s.expired+'</b> · 归档 <b>'+s.archived+'</b><br>'+
+    '上下文估算 <b>'+s.included_tokens+'</b> / 全池 <b>'+s.total_tokens+'</b> tokens';
+}
+function renderViewBar(){
+  const bar = document.getElementById('viewBar');
+  const count = {all:STATS?STATS.active:0, included:STATS?STATS.included:0,
+    excluded:STATS?STATS.active-STATS.included:0, expired:STATS?STATS.expired:0,
+    archived:STATS?STATS.archived:0};
+  bar.innerHTML = VIEWS.map(([k,label])=>
+    '<span class="vchip'+(VIEW===k?' active':'')+'" onclick="setView(\''+k+'\')">'+label+' '+(count[k]||0)+'</span>'
+  ).join('');
+}
+function setView(v){ VIEW=v; PAGE=1; ACTIVE_TAG=null; loadMem(); refreshPreview(); }
+let searchTimer=null;
+function onSearch(v){ clearTimeout(searchTimer); searchTimer=setTimeout(()=>{ SEARCH=v.trim(); PAGE=1; loadMem(); },250); }
+function onSort(v){ SORT=v; PAGE=1; loadMem(); }
+function renderPager(){
+  const total = MEM.length, pages = Math.max(1, Math.ceil(total/PAGE_SIZE));
+  if(PAGE>pages) PAGE=pages;
+  document.getElementById('pager').innerHTML = total<=PAGE_SIZE
+    ? (total ? '共 '+total+' 条' : '')
+    : '<button class="btn sm" '+(PAGE<=1?'disabled':'')+' onclick="gotoPage('+(PAGE-1)+')">上一页</button>'+
+      '<span>第 '+PAGE+' / '+pages+' 页 · 共 '+total+' 条</span>'+
+      '<button class="btn sm" '+(PAGE>=pages?'disabled':'')+' onclick="gotoPage('+(PAGE+1)+')">下一页</button>';
+}
+function gotoPage(p){ PAGE=p; renderMem(); renderPager(); document.getElementById('memList').scrollTop=0; }
 function renderFilter(){
   const bar = document.getElementById('filterBar');
   let html = '<span class="chip'+(ACTIVE_TAG===null?' active':'')+'" onclick="setFilter(null)">全部 '+MEM.length+'</span>';
@@ -376,6 +458,7 @@ function memCard(m){
   const lifeLabel = life==='temporary' ? '暂时' : '永久';
   const tags = (m.tags||[]).map(t=>'<span class="tag usertag" onclick="setFilter(\''+esc(t)+'\')">#'+esc(t)+'</span>').join('');
   const expiredFlag = m.expired ? '<span class="expired-flag">已过期·可清理</span>' : '';
+  const archivedFlag = m.archived ? '<span class="tag" style="background:#eef0ff;color:var(--brand)">已归档</span>' : '';
   const hasSum = !!m.summary;
   const tok = hasSum
     ? '~'+m.tokens+' tok（提要）/ 全文 ~'+(m.raw_tokens||0)+' tok'
@@ -387,7 +470,7 @@ function memCard(m){
         <button class="btn ghost sm" onclick="aiSummary('${m.id}',this)" title="调用你配置的模型重新生成提要（会额外请求一次模型）">AI 提要</button>
       </div>` : '';
   return `
-    <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}" data-id="${m.id}">
+    <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}${m.archived?' archived':''}" data-id="${m.id}">
       <div class="mem-top">
         <label class="sw"><input type="checkbox" ${m.include?'checked':''} onchange="toggleInc('${m.id}',this.checked)"><span class="track"></span></label>
         <span class="mem-title" title="${esc(m.title)}">${esc(m.title)}</span>
@@ -400,8 +483,9 @@ function memCard(m){
         <span class="tag ${m.layer}">${LAYER[m.layer]||m.layer}</span>
         ${tags}
         <span class="tok">${tok}</span>
-        ${expiredFlag}
+        ${expiredFlag}${archivedFlag}
         <span class="spacer" style="flex:1"></span>
+        <button class="btn ghost sm" onclick="toggleArchive('${m.id}')">${m.archived?'恢复':'归档'}</button>
         <button class="btn ghost sm" onclick="editMem('${m.id}')">编辑</button>
         <button class="btn ghost sm danger" onclick="delMem('${m.id}')">删除</button>
       </div>${controls}
@@ -439,6 +523,7 @@ function renderMem(){
   const box = document.getElementById('memList');
   document.getElementById('memCount').textContent = MEM.length;
   let list = ACTIVE_TAG ? MEM.filter(m=>(m.tags||[]).includes(ACTIVE_TAG)) : MEM.slice();
+  list = list.slice((PAGE-1)*PAGE_SIZE, PAGE*PAGE_SIZE);
 
   if(!GROUP_BY_TAG){
     box.innerHTML = list.length ? list.map(memCard).join('') : '<div style="padding:14px;color:var(--muted);font-size:12px">没有匹配的记忆。</div>';
@@ -537,22 +622,50 @@ function mdRender(src){
 async function toggleInc(id,v){ await api('/api/memories/'+id, jopts('PUT',{include:v})); await loadMem(); refreshPreview(); }
 async function togglePin(id){ const m=MEM.find(x=>x.id===id); await api('/api/memories/'+id, jopts('PUT',{pin:!m.pin})); await loadMem(); refreshPreview(); }
 /* ---- 删除确认弹窗（替代原生 confirm，避免 iframe 拦截） ---- */
-let PENDING_DEL_ID = null;
-function askDel(id){
-  const m = MEM.find(x=>x.id===id); if(!m) return;
-  PENDING_DEL_ID = id;
-  document.getElementById('confirmBody').textContent = '确定删除「'+m.title+'」吗？此操作不可撤销。';
+let PENDING = null;   // {kind:'delete'|'batch', id?, action?, text}
+function openConfirm(title, text, okText, pending){
+  document.getElementById('confirmTitle').textContent = title;
+  document.getElementById('confirmBody').textContent = text;
+  document.getElementById('confirmOk').textContent = okText;
+  PENDING = pending;
   document.getElementById('confirmMask').classList.add('show');
 }
-function closeConfirm(){ document.getElementById('confirmMask').classList.remove('show'); PENDING_DEL_ID=null; }
+function askDel(id){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  openConfirm('确认删除','确定删除「'+m.title+'」吗？此操作不可撤销。','确认删除',{kind:'delete',id});
+}
+function closeConfirm(){ document.getElementById('confirmMask').classList.remove('show'); PENDING=null; }
 async function doConfirm(){
-  if(!PENDING_DEL_ID) return;
-  const id = PENDING_DEL_ID;
+  if(!PENDING) return;
+  const p = PENDING;
   closeConfirm();
-  await api('/api/memories/'+id,{method:'DELETE'});
+  if(p.kind==='delete'){
+    await api('/api/memories/'+p.id,{method:'DELETE'});
+  } else if(p.kind==='batch'){
+    const d = await api('/api/memories/batch', jopts('POST',{action:p.action,ids:p.ids||[]}));
+    if(!d.ok){ showErr(d.error||'批量操作失败'); return; }
+    const note = document.getElementById('saveNote');
+    note.style.display='block';
+    note.textContent = '批量操作完成：'+p.label+'，影响 '+d.affected+' 条。';
+  }
   await loadMem(); refreshPreview();
 }
-async function delMem(id){ askDel(id); }   // 兼容卡片 onclick
+async function delMem(id){ askDel(id); }
+async function toggleArchive(id){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  await api('/api/memories/'+id, jopts('PUT',{archived:!m.archived}));
+  await loadMem(); refreshPreview();
+}
+function batchArchiveExpired(){
+  if(!STATS || !STATS.expired){ showErr('当前没有已过期的记忆'); return; }
+  openConfirm('归档已过期','将 '+STATS.expired+' 条已过期记忆移入「已归档」（不删除，可随时恢复）。','确认归档',
+    {kind:'batch',action:'archive_expired',label:'归档已过期'});
+}
+function askDeleteExpired(){
+  if(!STATS || !STATS.expired){ showErr('当前没有已过期的记忆'); return; }
+  openConfirm('删除已过期','将永久删除 '+STATS.expired+' 条已过期记忆，此操作不可撤销。','确认删除',
+    {kind:'batch',action:'delete_expired',label:'删除已过期'});
+}
 
 /* ---- 编辑弹窗（替代 5 连 prompt） ---- */
 let EDIT_ID = null;
@@ -667,6 +780,59 @@ async function doPreview(){
 }
 async function refreshPreview(){ await doPreview(); }
 
+/* ---- 提问区：本地检索候选，用户决定是否纳入 ---- */
+function onQuestionInput(){
+  clearTimeout(REC_TIMER);
+  REC_TIMER = setTimeout(loadRecs, 300);
+}
+async function loadRecs(){
+  const q = document.getElementById('question').value.trim();
+  const box = document.getElementById('recBox');
+  if(q.length < 2){ RECS=[]; REC_Q=''; box.style.display='none'; return; }
+  const d = await api('/api/recommend', jopts('POST',{question:q,top_k:8}));
+  if(!d.ok || !d.items || !d.items.length){
+    RECS=[]; REC_Q=q; box.style.display='block';
+    document.getElementById('recList').innerHTML='<div class="rec-empty">没有找到相关记忆，将只按你的系统提示词回答。</div>';
+    return;
+  }
+  RECS=d.items; REC_Q=q; box.style.display='block';
+  document.getElementById('recList').innerHTML = RECS.map(r=>
+    '<label class="rec-item"><input type="checkbox" '+(r.include?'checked':'')+
+    ' onchange="toggleRec(\''+r.id+'\',this.checked)">'+
+    '<span class="rec-title" title="'+esc(r.title)+'">'+esc(r.title)+'</span>'+
+    '<span class="rec-score">相关 '+r.score+'</span>'+
+    (r.expired?'<span class="expired-flag">已过期</span>':'')+'</label>'
+  ).join('');
+}
+async function toggleRec(id,v){
+  const r = RECS.find(x=>x.id===id); if(r) r.include=v;
+  await api('/api/memories/'+id, jopts('PUT',{include:v}));
+  await loadMem(); refreshPreview();
+}
+async function adoptRecs(){
+  const picks = RECS.slice(0,5);
+  if(!picks.length){ showErr('当前没有可采用的候选'); return; }
+  for(const r of picks){
+    await api('/api/memories/'+r.id, jopts('PUT',{include:true}));
+    r.include=true;
+  }
+  await loadMem(); refreshPreview(); renderRecList();
+  const note=document.getElementById('saveNote');
+  note.style.display='block';
+  note.textContent='已采用 '+picks.length+' 条相关记忆进入上下文（含此前已勾选的）。你仍可在左侧单独取消。';
+}
+async function clearRecs(){
+  for(const r of RECS){ await api('/api/memories/'+r.id, jopts('PUT',{include:false})); r.include=false; }
+  await loadMem(); refreshPreview(); renderRecList();
+}
+function renderRecList(){
+  document.getElementById('recList').innerHTML = RECS.map(r=>
+    '<label class="rec-item"><input type="checkbox" '+(r.include?'checked':'')+
+    ' onchange="toggleRec(\''+r.id+'\',this.checked)">'+
+    '<span class="rec-title">'+esc(r.title)+'</span>'+
+    '<span class="rec-score">相关 '+r.score+'</span></label>'
+  ).join('');
+}
 function clearErr(){document.getElementById('errBox').innerHTML='';}
 function showErr(msg){document.getElementById('errBox').innerHTML='<div class="err">'+esc(msg)+'</div>';}
 
@@ -729,16 +895,19 @@ async function doChat(){
   ans.classList.add('md');
   LAST = {question:q, answer:d.content};
   document.getElementById('question').value = '';   // 回答完成后清空输入框，方便问下一个
+  RECS=[]; REC_Q=''; document.getElementById('recBox').style.display='none';
   // 问答已由后端自动写为暂时记忆，这里只负责刷新列表并高亮新条目
   const note = document.getElementById('saveNote');
   note.style.display = 'block';
-  note.textContent = '本轮问答已全文存入记忆池（暂时记忆，默认不纳入上下文），并自动生成内容提要，默认用提要进入上下文。可在卡片上展开全文、切换「用提要入上下文」，或点「编辑」改写提要 / 改成永久。';
+  note.textContent = d.saved && d.saved.merged
+    ? '本轮问题与已有记忆重复，答案已合并进原条目（全文保留），未新增卡片。'
+    : '本轮问答已全文存入记忆池（暂时记忆，默认不纳入上下文），并自动生成内容提要，默认用提要进入上下文。可在卡片上展开全文、切换「用提要入上下文」，或点「编辑」改写提要 / 改成永久。';
   if(d.saved){
     if(d.saved.sanitized && d.saved.sanitized.length){
       note.textContent += ' 敏感信息已脱敏：'+d.saved.sanitized.join('、')+'。';
     }
-    ACTIVE_TAG = null;   // 回到“全部”，确保新条目可见
-    GROUP_BY_TAG = false;
+    ACTIVE_TAG = null; GROUP_BY_TAG = false; SEARCH=''; VIEW='all'; SORT='recent'; PAGE=1;
+    document.getElementById('memSearch').value='';
     await loadMem(); refreshPreview();
     const el = document.querySelector('.mem[data-id="'+d.saved.item.id+'"]');
     if(el){

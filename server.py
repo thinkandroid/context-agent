@@ -390,6 +390,7 @@ def normalize_memory(m):
     if not isinstance(m.get("summary"), str):
         m["summary"] = ""
     m["use_summary"] = bool(m.get("use_summary")) and bool(m["summary"])
+    m["archived"] = bool(m.get("archived", False))   # 归档：不进检索、不进上下文，可恢复
     # 过期只标记、不删除
     m["expired"] = False
     if m["lifetime"] == "temporary":
@@ -459,6 +460,101 @@ def extract_summary(question, answer, limit=SUMMARY_MAX_CHARS):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+# ---------- 检索、筛选与容量统计（本地，零模型调用） ----------
+def _search_tokens(text):
+    """中文按相邻二字切分，英文按单词切分，作为本地检索的词项。"""
+    s = str(text or "").lower()
+    out = set(re.findall(r"[a-z0-9]{2,}", s))
+    for seg in re.findall(r"[\u4e00-\u9fff]+", s):
+        if len(seg) == 1:
+            out.add(seg)
+        else:
+            for i in range(len(seg) - 1):
+                out.add(seg[i:i + 2])
+    return out
+
+
+def relevance_score(m, question, q_tokens=None):
+    """标题/标签/提要/全文加权匹配，归一到 0~100。"""
+    qt = q_tokens if q_tokens is not None else _search_tokens(question)
+    if not qt:
+        return 0
+    fields = (
+        (m.get("title", ""), 3.0),
+        (" ".join(m.get("tags") or []), 2.0),
+        (m.get("summary", ""), 1.5),
+        (m.get("content", ""), 0.5),
+    )
+    score = 0.0
+    for text, weight in fields:
+        ft = _search_tokens(text)
+        if ft:
+            score += weight * len(qt & ft) / len(qt)
+    return int(round(min(100.0, score / 7.0 * 100.0)))
+
+
+def recommend_memories(mems, question, top_k=8):
+    """按问题本地召回候选；归档项不参与。返回带相关度的精简条目。"""
+    qt = _search_tokens(question)
+    if not qt:
+        return []
+    scored = []
+    for m in mems:
+        if m.get("archived"):
+            continue
+        s = relevance_score(m, question, qt)
+        if s > 0:
+            scored.append((s, m))
+    scored.sort(key=lambda x: (-x[0], not x[1].get("include", False), str(x[1].get("title", ""))))
+    out = []
+    for s, m in scored[:top_k]:
+        out.append({
+            "id": m["id"], "title": m.get("title", "未命名"), "score": s,
+            "tokens": m.get("tokens", 0), "include": bool(m.get("include")),
+            "layer": m.get("layer"), "layer_label": LAYER_LABELS.get(m.get("layer"), m.get("layer")),
+            "expired": bool(m.get("expired")), "lifetime": m.get("lifetime")
+        })
+    return out
+
+
+def pool_stats(mems):
+    active = [m for m in mems if not m.get("archived")]
+    included = [m for m in active if m.get("include")]
+    return {
+        "total": len(mems),
+        "active": len(active),
+        "archived": len(mems) - len(active),
+        "included": len(included),
+        "expired": len([m for m in active if m.get("expired")]),
+        "total_tokens": sum(int(m.get("tokens") or 0) for m in active),
+        "included_tokens": sum(int(m.get("tokens") or 0) for m in included),
+        "by_layer": {k: len([m for m in active if m.get("layer") == k]) for k in LAYER_LABELS}
+    }
+
+
+def select_memories(mems, q="", view="all", sort="recent"):
+    """按搜索词/视图筛选并排序。归档项默认从普通视图排除。"""
+    out = [m for m in mems if not m.get("archived")] if view != "archived" else [m for m in mems if m.get("archived")]
+    if view == "included":
+        out = [m for m in out if m.get("include")]
+    elif view == "excluded":
+        out = [m for m in out if not m.get("include")]
+    elif view == "expired":
+        out = [m for m in out if m.get("expired")]
+    q = str(q or "").strip().lower()
+    if q:
+        out = [m for m in out if q in " ".join(str(m.get(k) or "") for k in
+               ("title", "content", "summary")).lower()
+               or q in " ".join(m.get("tags") or []).lower()]
+    if sort == "tokens":
+        out.sort(key=lambda m: -int(m.get("tokens") or 0))
+    elif sort == "title":
+        out.sort(key=lambda m: str(m.get("title") or ""))
+    else:  # recent：最近创建在前
+        out.sort(key=lambda m: str(m.get("created") or ""), reverse=True)
+    return out
+
+
 def append_memory(data, default_lifetime="permanent"):
     """向记忆池追加一条记忆，写入前脱敏。返回 (item, 命中的敏感类型)。"""
     mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
@@ -484,7 +580,8 @@ def append_memory(data, default_lifetime="permanent"):
         "tokens": estimate_tokens(clean),
         "tags": sanitize_tags(data.get("tags", [])),
         "lifetime": lt,
-        "created": datetime.now().isoformat(timespec="seconds")
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "archived": bool(data.get("archived", False))
     }
     normalize_memory(item)
     mems.append(item)
@@ -502,7 +599,7 @@ def refresh_tokens(memories):
 
 def assemble(memories, question, config):
     """按用户勾选组装 messages，返回预览与统计。"""
-    included = [m for m in memories if m.get("include")]
+    included = [m for m in memories if m.get("include") and not m.get("archived")]
     pinned = [m for m in included if m.get("pin")]
     rest = [m for m in included if not m.get("pin")]
 
@@ -728,16 +825,23 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"config": cfg, "key_masked": masked, "has_key": bool(key),
                              "modes": ANSWER_MODES, "tools": tool_list})
         elif path == "/api/memories":
+            from urllib.parse import parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            q = (qs.get("q") or [""])[0]
+            view = (qs.get("view") or ["all"])[0]
+            sort = (qs.get("sort") or ["recent"])[0]
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
-            # 汇总所有标签及计数，供前端筛选栏展示
+            # 标签计数基于全部条目（含归档），供筛选栏展示
             tag_count = {}
             for m in mems:
                 for t in m.get("tags", []):
                     tag_count[t] = tag_count.get(t, 0) + 1
             all_tags = [{"name": t, "count": c} for t, c in sorted(tag_count.items(), key=lambda x: (-x[1], x[0]))]
             save_json(MEM_FILE, mems)   # 把 normalize 补齐的字段写回，完成旧数据迁移
-            self._send(200, {"memories": mems, "layers": LAYER_LABELS,
-                             "all_tags": all_tags, "temp_ttl_days": TEMP_TTL_DAYS})
+            shown = select_memories(mems, q, view, sort)
+            self._send(200, {"memories": shown, "layers": LAYER_LABELS,
+                             "all_tags": all_tags, "temp_ttl_days": TEMP_TTL_DAYS,
+                             "stats": pool_stats(mems), "filter": {"q": q, "view": view, "sort": sort}})
         else:
             self._send(404, {"error": "not found"})
 
@@ -754,6 +858,51 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/memories":
             item, hits = append_memory(data, default_lifetime="permanent")
             self._send(200, {"ok": True, "item": item, "sanitized": hits})
+        elif path == "/api/recommend":
+            # 本地检索候选：零模型调用，前端在用户输入时实时请求
+            mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
+            question = str(data.get("question", ""))
+            top_k = data.get("top_k", 8)
+            try:
+                top_k = max(1, min(20, int(top_k)))
+            except (ValueError, TypeError):
+                top_k = 8
+            self._send(200, {"ok": True, "items": recommend_memories(mems, question, top_k),
+                             "question": question})
+        elif path == "/api/memories/batch":
+            # 批量治理：归档 / 取消归档 / 删除（含清理已过期）
+            mems = load_json(MEM_FILE, DEFAULT_MEMORIES)
+            action = data.get("action", "")
+            ids = set(str(x) for x in (data.get("ids") or []))
+            if action == "archive_expired":
+                refresh_tokens(mems)
+                ids = set(m["id"] for m in mems if m.get("expired") and not m.get("archived"))
+                action = "archive"
+            elif action == "delete_expired":
+                refresh_tokens(mems)
+                ids = set(m["id"] for m in mems if m.get("expired"))
+                action = "delete"
+            removed = 0
+            if action == "archive":
+                for m in mems:
+                    if m["id"] in ids and not m.get("archived"):
+                        m["archived"] = True
+                        m["include"] = False   # 归档同时退出上下文
+                        removed += 1
+            elif action == "unarchive":
+                for m in mems:
+                    if m["id"] in ids and m.get("archived"):
+                        m["archived"] = False
+                        removed += 1
+            elif action == "delete":
+                before = len(mems)
+                mems = [m for m in mems if m["id"] not in ids]
+                removed = before - len(mems)
+            else:
+                self._send(400, {"ok": False, "error": "未知批量操作"})
+                return
+            save_json(MEM_FILE, mems)
+            self._send(200, {"ok": True, "action": action, "affected": removed, "stats": pool_stats(mems)})
         elif path == "/api/preview":
             cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
             mems = refresh_tokens(load_json(MEM_FILE, DEFAULT_MEMORIES))
@@ -781,19 +930,46 @@ class Handler(BaseHTTPRequestHandler):
             # 每轮成功问答自动写回记忆池，默认「暂时」且默认不纳入上下文。
             # 只有回答成功且有内容时才写；失败不产生记忆垃圾。
             if result.get("ok") and str(result.get("content") or "").strip():
-                full_text = "问：" + question + "\n答：" + result["content"]
-                item, hits = append_memory({
-                    "title": "问答：" + _short_title(question),
-                    "content": full_text,                       # 原文完整保存
-                    "summary": extract_summary(question, result["content"]),
-                    "use_summary": True,                        # 默认用提要进上下文，用户可改
-                    "layer": "history",
-                    "include": False,
-                    "pin": False,
-                    "tags": ["问答"],
-                    "lifetime": "temporary"
-                }, default_lifetime="temporary")
-                result["saved"] = {"item": item, "sanitized": hits}
+                answer = str(result["content"])
+                # 去重：同一问题（忽略空白/大小写）再次提问时合并到原条目，不无限堆新卡片
+                qkey = re.sub(r"\s+", "", question).lower()
+                dup = None
+                for m in mems:
+                    mm = re.match(r"^问：([\s\S]*?)\n答：", str(m.get("content") or ""))
+                    if mm and re.sub(r"\s+", "", mm.group(1)).lower() == qkey:
+                        dup = m
+                        break
+                if dup:
+                    raw = load_json(MEM_FILE, DEFAULT_MEMORIES)
+                    target = next((x for x in raw if x.get("id") == dup["id"]), None)
+                    merged_text = str(target.get("content") or "") + "\n\n---\n\n答：" + answer
+                    clean, hits = sanitize_text(merged_text, _cfg_secrets())
+                    target["content"] = clean
+                    target["summary"] = extract_summary(question, answer)
+                    target["use_summary"] = True
+                    target["created"] = datetime.now().isoformat(timespec="seconds")
+                    target["archived"] = False
+                    target["include"] = False
+                    target["lifetime"] = "temporary"
+                    normalize_memory(target)
+                    refresh_tokens([target])
+                    save_json(MEM_FILE, raw)
+                    item, merged = target, True
+                else:
+                    full_text = "问：" + question + "\n答：" + answer
+                    item, hits = append_memory({
+                        "title": "问答：" + _short_title(question),
+                        "content": full_text,                   # 原文完整保存
+                        "summary": extract_summary(question, answer),
+                        "use_summary": True,                    # 默认用提要进上下文，用户可改
+                        "layer": "history",
+                        "include": False,
+                        "pin": False,
+                        "tags": ["问答"],
+                        "lifetime": "temporary"
+                    }, default_lifetime="temporary")
+                    merged = False
+                result["saved"] = {"item": item, "sanitized": hits, "merged": merged}
             self._send(200, result)
         elif path == "/api/commit":
             # 兼容旧调用：把一轮问答写回记忆池（默认暂时）
@@ -857,9 +1033,9 @@ class Handler(BaseHTTPRequestHandler):
             hits = []
             for m in mems:
                 if m["id"] == mid:
-                    for k in ("title", "layer", "include", "pin"):
+                    for k in ("title", "layer", "include", "pin", "archived"):
                         if k in data:
-                            m[k] = data[k]
+                            m[k] = bool(data[k]) if k in ("include", "pin", "archived") else data[k]
                     if "content" in data:
                         clean, hits = sanitize_text(data["content"], _cfg_secrets())
                         m["content"] = clean
