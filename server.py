@@ -11,6 +11,8 @@ import uuid
 import html as html_mod
 import urllib.request
 import urllib.error
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -65,8 +67,23 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "search_web",
+            "description": "【专用工具·找网址】用关键词搜索网页，返回候选标题、网址、摘要，并标注是否为官方/政府来源。当需要实时或外部信息、但你不知道具体网址时，必须先调用本工具找候选，再用 fetch_url 抓其中一个正文；绝对不要凭记忆拼造网址。适用：开放时间、票价、预约方式、新闻、政策、某机构最新动态等易变事实。注意：稳定常识或介绍类问题（如「某地有什么好玩的」「解释某个概念」）不需要联网，直接回答即可。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词，尽量包含主体+要查的事实，例如「上海迪士尼 开放时间 预约」。必填。"},
+                    "limit": {"type": "integer", "description": "返回几条候选，1到10，默认6。选填。"}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "fetch_url",
-            "description": "【通用工具·兜底】抓取任意网页并返回正文文本。当没有专用工具能回答用户问题（如查车票、查新闻、查某个网站内容、查实时信息），或用户直接给出了网址时，使用本工具联网获取真实内容。选择规则：先看有没有专用工具——天气类问题用 get_weather；其它需要实时/外部信息、且没有专用工具可用的，一律用本工具。重要：连续抓取 2-3 个网址仍失败或被反爬拦截时，立即停止尝试，基于已有信息如实回答，并说明该实时信息无法通过工具获取、建议用户去官方渠道查询。绝对不要无休止地更换网址反复尝试。不要凭记忆编造实时数据。",
+            "description": "【通用工具·兜底】抓取指定网址并返回正文文本。用于两种情况：用户直接给出了网址；或已通过 search_web 拿到候选网址后，抓取其中一个。选择规则：天气类问题用 get_weather；不知道网址但需要实时信息时先用 search_web；其余再用本工具。优先选择官网、政府域名或官方公众号文章；百科类站点反爬严重，不要作为首选来源。若结果里 quality 不为 good（low/empty/blocked/error），说明该页反爬、需 JS 渲染或无法访问，请换一个不同域名的候选源，不要在同一个站点反复更换网址。连续 2-3 次抓取失败后立即停止，基于已有信息如实回答，并说明该实时信息无法通过工具获取、建议用户以官方渠道为准。不要凭记忆编造实时数据。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -167,6 +184,97 @@ def _guess_encoding(raw, header=None):
     return "utf-8"
 
 
+# 页面反爬 / 需 JS 渲染的典型特征
+BLOCK_HINTS = ("验证码", "请开启javascript", "访问验证", "captcha", "access denied",
+               "403 forbidden", "安全验证", "人机验证", "请登录后查看",
+               "您需要启用", "just a moment", "enable javascript")
+
+
+def _host_of(url):
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _source_rank(url, title):
+    """候选来源可信度打分：官方/政府优先，百科类降权。"""
+    host = _host_of(url)
+    t = title or ""
+    score, tags = 0, []
+    if host.endswith(".gov.cn") or ".gov.cn" in host or host.endswith(".gov"):
+        score += 6
+        tags.append("政府")
+    if "官方" in t or "官网" in t or "official" in host:
+        score += 4
+        tags.append("官方")
+    if any(k in host for k in ("baike.baidu.com", "wikipedia.org", "baike.", "wiki.")):
+        score -= 8
+        tags.append("百科")
+    if any(k in host for k in ("zhihu.com", "csdn.net", "sohu.com", "163.com",
+                               "toutiao.com", "baijiahao")):
+        score -= 2
+        tags.append("聚合内容")
+    path = urlparse(url).path.strip("/")
+    if not path:
+        score += 1
+    return score, tags
+
+
+def search_web(query, limit=6):
+    """【专用工具·找网址】免费无 key 的网页搜索（Bing RSS），返回候选标题/网址/摘要。"""
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "error": "搜索关键词不能为空"}
+    try:
+        limit = max(1, min(10, int(limit)))
+    except (ValueError, TypeError):
+        limit = 6
+    fail_hint = ("搜索不可用。若用户给了网址可直接用 fetch_url；否则基于已有信息如实回答，"
+                 "说明该实时信息无法通过工具获取、建议用户以官方渠道为准，不要编造。")
+    url = "https://www.bing.com/search?q=%s&format=rss" % urllib.parse.quote(q)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read(500_000)
+    except Exception as e:
+        return {"ok": False, "error": "搜索服务不可用：%s: %s" % (type(e).__name__, str(e)),
+                "hint": fail_hint}
+    try:
+        root = ET.fromstring(raw.decode("utf-8", errors="replace"))
+    except Exception as e:
+        return {"ok": False, "error": "搜索结果解析失败：%s" % e, "hint": fail_hint}
+
+    items = []
+    for it in root.findall(".//item"):
+        def txt(tag):
+            e = it.find(tag)
+            return (e.text or "").strip() if e is not None else ""
+        u = txt("link")
+        if not u.startswith(("http://", "https://")):
+            continue
+        title = re.sub(r"\s+", " ", txt("title"))
+        snip = re.sub(r"\s+", " ", txt("description"))
+        if len(snip) > 220:
+            snip = snip[:220] + "…"
+        rank, tags = _source_rank(u, title)
+        items.append({"title": title, "url": u, "snippet": snip, "rank": rank,
+                      "source_tags": tags, "official": rank >= 4})
+    items.sort(key=lambda x: -x["rank"])   # 稳定排序：同分保持搜索原序
+    items = items[:limit]
+    if not items:
+        return {"ok": False, "error": "没有搜到候选结果", "hint": fail_hint}
+    return {
+        "ok": True, "query": q, "engine": "bing-rss", "count": len(items), "items": items,
+        "hint": ("优先选 official=true 或 source_tags 含「政府/官方」的候选，用 fetch_url 抓其中一个正文；"
+                 "百科类仅作背景参考。不要凭记忆拼造网址。")
+    }
+
+
 def fetch_url(url, max_chars=4000):
     """通用工具：抓取任意网页并提取正文文本。"""
     url = str(url).strip()
@@ -187,9 +295,13 @@ def fetch_url(url, max_chars=4000):
             ctype = resp.headers.get("Content-Type", "")
             final_url = resp.geturl()
     except urllib.error.HTTPError as e:
-        return {"ok": False, "error": "HTTP %s（可能是反爬或需要登录）" % e.code, "url": url}
+        return {"ok": False, "quality": "error", "url": url,
+                "error": "HTTP %s（可能是反爬或需要登录）" % e.code,
+                "hint": "该页反爬或需要登录。请换一个不同域名的候选来源，不要在同站反复换网址。"}
     except Exception as e:
-        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)), "url": url}
+        return {"ok": False, "quality": "error", "url": url,
+                "error": "%s: %s" % (type(e).__name__, str(e)),
+                "hint": "该网址无法访问。请换一个不同域名的候选来源，或基于已有信息如实回答。"}
 
     enc = _guess_encoding(raw, ctype)
     try:
@@ -212,21 +324,38 @@ def fetch_url(url, max_chars=4000):
         content = "\n".join(parser.parts)
 
     content = html_mod.unescape(content).strip()
+    head = content[:600].lower()
+    blocked = any(h in head for h in BLOCK_HINTS)
+    if not content:
+        quality, note = "empty", "页面没有可提取的正文，可能被反爬或需要 JS 渲染"
+    elif blocked:
+        quality, note = "blocked", "命中反爬/验证页特征，正文不可用"
+    elif len(content) < 200:
+        quality, note = "low", "正文过短，疑似反爬、验证码或需要 JS 渲染"
+    else:
+        quality, note = "good", ""
     truncated = len(content) > max_chars
     if truncated:
         content = content[:max_chars] + "\n…（内容过长已截断）"
-    return {
-        "ok": True,
+    out = {
+        "ok": quality == "good",
         "url": url,
         "final_url": final_url,
         "content_type": ctype,
         "chars": len(content),
         "truncated": truncated,
+        "quality": quality,
         "content": content or "（页面没有可提取的正文，可能被反爬或需要 JS 渲染）"
     }
+    if quality != "good":
+        out["error"] = note
+        out["hint"] = ("该页不适合作为来源。请换一个不同域名的候选网址（优先官网/政府源），"
+                       "不要在同一个站点反复更换网址。若连续多次失败，直接基于已有信息如实回答，"
+                       "并说明该实时信息无法通过工具获取、建议用户以官方渠道为准。")
+    return out
 
 
-TOOL_FUNCS = {"get_weather": get_weather, "fetch_url": fetch_url}
+TOOL_FUNCS = {"get_weather": get_weather, "search_web": search_web, "fetch_url": fetch_url}
 
 
 def execute_tool(name, arguments):
@@ -885,6 +1014,8 @@ def agent_loop(messages, config, max_rounds=6, on_step=None, on_delta=None):
     rounds = 0
     fail_streak = 0
     forced_finish = False
+    failed_hosts = set()
+    last_host_hint = ()
 
     def emit(step):
         trace.append(step)
@@ -925,21 +1056,41 @@ def agent_loop(messages, config, max_rounds=6, on_step=None, on_delta=None):
             emit({"round": rnd, "type": "tool_call", "name": name, "args": args_raw})
             result = execute_tool(name, args_raw)
             emit({"round": rnd, "type": "tool_result", "name": name, "result": result})
-            fail_streak = 0 if _result_usable(result) else fail_streak + 1
+            usable = _result_usable(result)
+            fail_streak = 0 if usable else fail_streak + 1
+            if not usable:
+                try:
+                    a = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
+                    host = _host_of(str(a.get("url") or ""))
+                    if host:
+                        failed_hosts.add(host)
+                except Exception:
+                    pass
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id"),
                 "content": json.dumps(result, ensure_ascii=False)
             })
 
+        # 站点级失败降权：把已失败域名告诉模型，避免它换个网址继续撞同一个反爬站
+        if failed_hosts and fail_streak and not forced_finish:
+            sig = tuple(sorted(failed_hosts))
+            if sig != last_host_hint:
+                last_host_hint = sig
+                messages.append({"role": "user",
+                                 "content": "这些域名已抓取失败，不要再尝试（包括同站其它网址）："
+                                            + "、".join(sig)
+                                            + "。请换一个不同域名的来源，或基于已有信息如实回答。"})
+
         if fail_streak >= FAIL_LIMIT and not forced_finish:
             forced_finish = True
             emit({"round": rnd, "type": "decide",
                   "content": "连续 %d 次抓取失败，触发熔断，停止重试并收尾" % fail_streak})
             messages.append({"role": "user",
-                             "content": "此前多次联网抓取都失败了。请立即停止再尝试新网址，"
-                                        "基于你已经获取到的信息（包括前面工具返回的内容）给出回答；"
-                                        "如果确实查不到，就如实说明并建议用户去官方渠道查询。现在请直接回答。"})
+                             "content": "此前多次联网尝试都失败了（反爬或页面无法抓取）。"
+                                        "请立即停止再尝试任何网址或搜索，基于你已经获取到的信息直接给出回答；"
+                                        "对于查不到的实时信息（开放时间、票价、预约方式等），如实说明无法通过工具核实，"
+                                        "并建议用户以官方公众号/官网为准，不要编造数据。现在请直接回答。"})
         # 回到循环顶部，带着工具结果再问模型
 
     # 跑满轮次仍未自然收尾：最后一次不给工具，拿已有信息强制总结
