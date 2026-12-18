@@ -270,6 +270,9 @@
     <div class="body setf">
       <label>标题</label>
       <input type="text" id="eTitle">
+      <div class="row" style="margin-top:6px">
+        <button type="button" class="btn sm" onclick="deriveTitle()">从内容提取标题（取问题开头）</button>
+      </div>
       <label>内容（全文，可任意修改）</label>
       <textarea id="eContent" rows="5"></textarea>
       <label>内容提要（可自己改写；勾选后用提要代替全文进入上下文）</label>
@@ -567,6 +570,14 @@ function editMem(id){
   document.getElementById('editMask').classList.add('show');
 }
 function closeEdit(){ document.getElementById('editMask').classList.remove('show'); EDIT_ID=null; }
+function deriveTitle(){
+  const content = document.getElementById('eContent').value.trim();
+  if(!content){ showErr('请先填写内容'); return; }
+  const m = content.match(/^问：([\s\S]*?)\n答：/);
+  let q = (m ? m[1] : content).replace(/\s+/g,' ').trim();
+  if(q.length > 24) q = q.slice(0,24)+'…';
+  document.getElementById('eTitle').value = '问答：' + q;
+}
 async function fillLocalSummary(){
   const content = document.getElementById('eContent').value.trim();
   if(!content){ showErr('请先填写内容'); return; }

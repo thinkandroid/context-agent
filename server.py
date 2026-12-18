@@ -379,6 +379,12 @@ def normalize_memory(m):
         m["lifetime"] = LIFETIME_DEFAULT
     if not m.get("created"):
         m["created"] = datetime.now().isoformat(timespec="seconds")
+    # 旧版手动保存的标题是「问答 2026/12/17 20:12:36」这种时间戳，自动改成问题开头
+    title = str(m.get("title") or "")
+    if re.match(r"^问答\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}", title):
+        qa = re.match(r"^问：([\s\S]*?)\n答：", str(m.get("content") or ""))
+        if qa:
+            m["title"] = "问答：" + _short_title(qa.group(1))
     # 旧记忆没有提要字段：保持原来的全文行为
     m.setdefault("summary", "")
     if not isinstance(m.get("summary"), str):
@@ -794,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = str(data.get("content") or "")
             qa = re.match(r"^问：([\s\S]*?)\n答：([\s\S]*)$", raw)
             item, hits = append_memory({
-                "title": data.get("title", "问答记录"),
+                "title": ("问答：" + _short_title(qa.group(1))) if qa else data.get("title", "问答记录"),
                 "content": raw,
                 "summary": extract_summary(qa.group(1), qa.group(2)) if qa else extract_summary("", raw),
                 "use_summary": True,
