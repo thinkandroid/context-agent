@@ -463,12 +463,14 @@ function memCard(m){
   const tok = hasSum
     ? '~'+m.tokens+' tok（提要）/ 全文 ~'+(m.raw_tokens||0)+' tok'
     : '~'+m.tokens+' tok';
-  const controls = hasSum ? `
+  // 控件对所有条目一致：没有提要时给「本地提要」按钮，勾选时自动补提要
+  const controls = `
       <div class="mem-ctrl">
-        <button class="btn ghost sm" onclick="toggleFull(this,'${m.id}')">全文</button>
+        ${hasSum ? `<button class="btn ghost sm" onclick="toggleFull(this,'${m.id}')">全文</button>`
+                 : `<button class="btn ghost sm" onclick="localSummary('${m.id}',this)" title="从全文本地抽取提要，不调用模型、不花钱">生成本地提要</button>`}
         <label class="sumsw" title="勾选后，进入上下文的是提要而不是全文"><input type="checkbox" ${m.use_summary?'checked':''} onchange="toggleUseSummary('${m.id}',this.checked)">用提要入上下文</label>
         <button class="btn ghost sm" onclick="aiSummary('${m.id}',this)" title="调用你配置的模型重新生成提要（会额外请求一次模型）">AI 提要</button>
-      </div>` : '';
+      </div>`;
   return `
     <div class="mem ${m.include?'in':'off'}${m.expired?' expired':''}${m.archived?' archived':''}" data-id="${m.id}">
       <div class="mem-top">
@@ -499,7 +501,30 @@ function toggleFull(btn,id){
   btn.textContent = showingFull ? '全文' : '收起';
   btn.dataset.on = showingFull ? '0' : '1';
 }
+async function localSummary(id,btn){
+  const m = MEM.find(x=>x.id===id); if(!m) return;
+  if(btn){ btn.disabled=true; btn.textContent='生成中…'; }
+  try{
+    const d = await api('/api/local_summary', jopts('POST',{content:m.content||''}));
+    if(!d.ok || !d.summary){ showErr('生成本地提要失败'); return; }
+    await api('/api/memories/'+id, jopts('PUT',{summary:d.summary}));
+    await loadMem(); refreshPreview();
+    const note = document.getElementById('saveNote');
+    note.style.display='block';
+    note.textContent = '已从全文生成本地提要（免费，未调用模型）。可在「编辑」里改写，或勾选「用提要入上下文」。';
+  }finally{
+    if(btn){ btn.disabled=false; }
+  }
+}
 async function toggleUseSummary(id,v){
+  // 提要为空时勾选无效，先本地补一份再勾，避免出现「勾了个空开关」
+  if(v){
+    const m = MEM.find(x=>x.id===id);
+    if(m && !(m.summary||'').trim()){
+      const d = await api('/api/local_summary', jopts('POST',{content:m.content||''}));
+      if(d.ok && d.summary) await api('/api/memories/'+id, jopts('PUT',{summary:d.summary}));
+    }
+  }
   await api('/api/memories/'+id, jopts('PUT',{use_summary:v}));
   await loadMem(); refreshPreview();
 }

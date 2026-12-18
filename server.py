@@ -385,10 +385,15 @@ def normalize_memory(m):
         qa = re.match(r"^问：([\s\S]*?)\n答：", str(m.get("content") or ""))
         if qa:
             m["title"] = "问答：" + _short_title(qa.group(1))
-    # 旧记忆没有提要字段：保持原来的全文行为
+    # 旧记忆没有提要字段：自动补一份本地抽取式提要，让新旧条目的能力一致。
+    # 注意只补提要、不改 use_summary，避免悄悄改变用户原本「用全文进上下文」的选择。
     m.setdefault("summary", "")
     if not isinstance(m.get("summary"), str):
         m["summary"] = ""
+    if not m["summary"].strip() and str(m.get("content") or "").strip():
+        raw = str(m["content"])
+        qa = re.match(r"^问：([\s\S]*?)\n答：([\s\S]*)$", raw)
+        m["summary"] = extract_summary(qa.group(1), qa.group(2)) if qa else extract_summary("", raw)
     m["use_summary"] = bool(m.get("use_summary")) and bool(m["summary"])
     m["archived"] = bool(m.get("archived", False))   # 归档：不进检索、不进上下文，可恢复
     # 过期只标记、不删除
