@@ -53,4 +53,4 @@ python server.py
 
 ## 许可
 
-个人项目，可自由使用与修改。
+本项目采用 [MIT License](LICENSE)，可自由使用、修改与分发，只需保留版权声明。
